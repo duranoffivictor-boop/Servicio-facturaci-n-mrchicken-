@@ -1,0 +1,74 @@
+import { eq } from 'drizzle-orm';
+import { db } from './index.ts';
+import { appCredentials } from './schema.ts';
+
+export interface AppCredentialRecord {
+  userUid: string;
+  username: string;
+  salt: string;
+  hash: string;
+}
+
+export async function getAppCredentialForUser(
+  userUid: string
+): Promise<AppCredentialRecord | null> {
+  try {
+    const rows = await db
+      .select()
+      .from(appCredentials)
+      .where(eq(appCredentials.userUid, userUid))
+      .limit(1);
+
+    if (rows.length === 0) return null;
+    return {
+      userUid: rows[0].userUid,
+      username: rows[0].username,
+      salt: rows[0].salt,
+      hash: rows[0].hash,
+    };
+  } catch (error) {
+    console.error('Database query failed in getAppCredentialForUser:', error);
+    throw new Error('No se pudieron verificar las credenciales de acceso.', {
+      cause: error,
+    });
+  }
+}
+
+export async function upsertAppCredentialForUser(
+  userUid: string,
+  username: string,
+  salt: string,
+  hash: string
+): Promise<AppCredentialRecord> {
+  try {
+    const rows = await db
+      .insert(appCredentials)
+      .values({
+        userUid,
+        username,
+        salt,
+        hash,
+      })
+      .onConflictDoUpdate({
+        target: appCredentials.userUid,
+        set: {
+          username,
+          salt,
+          hash,
+        },
+      })
+      .returning();
+
+    return {
+      userUid: rows[0].userUid,
+      username: rows[0].username,
+      salt: rows[0].salt,
+      hash: rows[0].hash,
+    };
+  } catch (error) {
+    console.error('Database write failed in upsertAppCredentialForUser:', error);
+    throw new Error('No se pudieron guardar las credenciales de acceso.', {
+      cause: error,
+    });
+  }
+}

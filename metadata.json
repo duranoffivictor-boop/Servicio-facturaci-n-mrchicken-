@@ -1,0 +1,6 @@
+{
+  "name": "Victor Duran System work",
+  "description": "Sistema de facturación y punto de venta para paletas de helado, dulces y golosinas con conexión a impresora térmica y de escritorio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

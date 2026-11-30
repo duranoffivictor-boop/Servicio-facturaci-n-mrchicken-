@@ -1,0 +1,91 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-sans: "DM Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+    background-color: #f8fafc;
+    color: #020617;
+    line-height: 1.6;
+    font-optical-sizing: auto;
+    font-feature-settings: "kern" 1, "liga" 1, "calt" 1;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+    color: #020617;
+    letter-spacing: -0.025em;
+    text-wrap: balance;
+  }
+
+  button {
+    border-width: 1px;
+    border-style: solid;
+    border-color: #cbd5e1;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Print Stylesheet: Isolates the printable receipt/invoice when printing */
+#printable-receipt-portal {
+  display: none;
+}
+
+@media print {
+  @page {
+    margin: 4mm;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    width: auto !important;
+    height: auto !important;
+  }
+
+  #app-shell {
+    display: none !important;
+  }
+
+  #printable-receipt-portal {
+    display: block !important;
+    width: 100% !important;
+    margin: 0 auto !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+
+  .receipt-paper-58mm {
+    width: 54mm !important;
+    max-width: 54mm !important;
+    font-size: 10px !important;
+    line-height: 1.35 !important;
+  }
+
+  .receipt-paper-80mm {
+    width: 74mm !important;
+    max-width: 74mm !important;
+    font-size: 11px !important;
+    line-height: 1.4 !important;
+  }
+
+  .receipt-paper-carta {
+    width: 100% !important;
+    max-width: 195mm !important;
+    font-size: 13px !important;
+    line-height: 1.5 !important;
+  }
+}

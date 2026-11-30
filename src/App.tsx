@@ -1,0 +1,1073 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion, MotionConfig } from 'motion/react';
+import { onAuthStateChanged, signOut } from 'firebase/auth';
+import { LogOut, Printer, X } from 'lucide-react';
+import { auth } from './lib/firebase';
+import { CatalogManager } from './components/CatalogManager';
+import { InvoiceHistory } from './components/InvoiceHistory';
+import { LoginScreen } from './components/LoginScreen';
+import { PosTerminal } from './components/PosTerminal';
+import { PrinterSettings } from './components/PrinterSettings';
+import { ReceiptPreview } from './components/ReceiptPreview';
+import { ShiftModal } from './components/ShiftModal';
+import { TopBar } from './components/TopBar';
+import { WeeklyDashboard } from './components/WeeklyDashboard';
+import { DEFAULT_CUSTOMERS, DEFAULT_SETTINGS, INITIAL_PRODUCTS } from './data/initialData';
+import {
+  ActiveTab,
+  BusinessSettings,
+  CartItem,
+  ConnectedHardwarePrinter,
+  Customer,
+  Invoice,
+  PaymentMethod,
+  Product,
+  ShiftRecord,
+} from './types/pos';
+import {
+  formatCurrency,
+  formatDateTime,
+  getInvoiceOwnerLabel,
+  padFolio,
+  PAYMENT_METHOD_LABELS,
+} from './utils/formatters';
+import {
+  buildEscPosReceipt,
+  buildEscPosShiftReport,
+  buildEscPosTestPage,
+  connectWebSerialPrinter,
+  connectWebUsbPrinter,
+  formatPlainTextReceipt,
+  formatPlainTextShiftReport,
+  sendBytesToWebSerial,
+  sendBytesToWebUsb,
+  sendToPythonBridge,
+  sendToRenderRelay,
+  triggerBrowserPrint,
+  WebSerialPortLike,
+  WebUSBDeviceLike,
+} from './utils/printerService';
+
+interface PersistedAppState {
+  products: Product[];
+  customers: Customer[];
+  invoices: Invoice[];
+  shifts: ShiftRecord[];
+  settings: BusinessSettings;
+}
+
+export default function App() {
+  // Authentication state: Step 1 Google ID token + Step 2 App username/password token (strictly in memory)
+  const [authStatus, setAuthStatus] = useState<{
+    checkingGoogle: boolean;
+    checkingAppAuth: boolean;
+    needsSetup: boolean;
+    googleUser: { email: string; token: string } | null;
+    appToken: string | null;
+    username: string | null;
+    ownerName: string;
+  }>({
+    checkingGoogle: true,
+    checkingAppAuth: false,
+    needsSetup: false,
+    googleUser: null,
+    appToken: null,
+    username: null,
+    ownerName: 'Azira Arcia',
+  });
+
+  const [activeTab, setActiveTab] = useState<ActiveTab>('facturacion');
+  const [products, setProducts] = useState<Product[]>(INITIAL_PRODUCTS);
+  const [customers, setCustomers] = useState<Customer[]>(DEFAULT_CUSTOMERS);
+  const [invoices, setInvoices] = useState<Invoice[]>([]);
+  const [shifts, setShifts] = useState<ShiftRecord[]>([]);
+  const [settings, setSettings] = useState<BusinessSettings>(DEFAULT_SETTINGS);
+  const [storeHydrated, setStoreHydrated] = useState(false);
+
+  const [lastIssuedInvoice, setLastIssuedInvoice] = useState<Invoice | null>(null);
+  const [modalPreviewInvoice, setModalPreviewInvoice] = useState<Invoice | null>(null);
+  const [isShiftModalOpen, setIsShiftModalOpen] = useState(false);
+
+  const [printTarget, setPrintTarget] = useState<
+    | { kind: 'invoice'; invoice: Invoice }
+    | { kind: 'shift'; shift: ShiftRecord }
+    | null
+  >(null);
+
+  const [printErrorToast, setPrintErrorToast] = useState<string | null>(null);
+  const [connectedPrinter, setConnectedPrinter] = useState<ConnectedHardwarePrinter | null>(null);
+  const usbDeviceRef = useRef<WebUSBDeviceLike | null>(null);
+  const serialPortRef = useRef<WebSerialPortLike | null>(null);
+
+  // Subscribe to Firebase Google Auth session (tokens stay strictly in memory)
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      if (!user) {
+        setStoreHydrated(false);
+        setAuthStatus({
+          checkingGoogle: false,
+          checkingAppAuth: false,
+          needsSetup: false,
+          googleUser: null,
+          appToken: null,
+          username: null,
+          ownerName: 'Azira Arcia',
+        });
+        return;
+      }
+
+      try {
+        const token = await user.getIdToken();
+        const email = user.email || user.displayName || 'Cuenta Google';
+        setAuthStatus((prev) => ({
+          ...prev,
+          checkingGoogle: false,
+          checkingAppAuth: true,
+          googleUser: { email, token },
+        }));
+
+        const res = await fetch('/api/app-auth/status', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const data = (await res.json()) as {
+          needsSetup?: boolean;
+          ownerName?: string;
+        };
+
+        setAuthStatus((prev) => ({
+          ...prev,
+          checkingGoogle: false,
+          checkingAppAuth: false,
+          needsSetup: Boolean(data.needsSetup),
+          ownerName: data.ownerName || 'Azira Arcia',
+        }));
+      } catch {
+        setAuthStatus((prev) => ({
+          ...prev,
+          checkingGoogle: false,
+          checkingAppAuth: false,
+          appToken: null,
+        }));
+      }
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // Load persisted data from server only after both Google Sign-In and username/password succeed
+  useEffect(() => {
+    if (!authStatus.googleUser || !authStatus.appToken) return;
+    let active = true;
+
+    const loadStore = async () => {
+      try {
+        const freshToken = auth.currentUser
+          ? await auth.currentUser.getIdToken()
+          : authStatus.googleUser?.token;
+        if (!freshToken || !authStatus.appToken) return;
+
+        const res = await fetch('/api/store', {
+          headers: {
+            Authorization: `Bearer ${freshToken}`,
+            'X-App-Token': authStatus.appToken,
+          },
+        });
+        if (!res.ok) {
+          throw new Error('No se pudieron cargar los datos.');
+        }
+        const data = (await res.json()) as { state?: Partial<PersistedAppState> | null };
+        if (!active) return;
+        const s = data.state;
+        if (s) {
+          if (Array.isArray(s.products)) {
+            setProducts(
+              s.products.map((p) => {
+                const rawCat = (p as { category?: string }).category;
+                const category =
+                  rawCat === 'postres'
+                    ? 'postres'
+                    : rawCat === 'candy' ||
+                      rawCat === 'dulces' ||
+                      rawCat === 'golosinas' ||
+                      rawCat === 'paquetes'
+                    ? 'candy'
+                    : 'popsicle';
+                return {
+                  ...p,
+                  category,
+                  cost: Number((p as Partial<Product>).cost) || 0,
+                };
+              })
+            );
+          }
+          if (Array.isArray(s.customers)) setCustomers(s.customers);
+          if (Array.isArray(s.invoices)) setInvoices(s.invoices);
+          if (Array.isArray(s.shifts)) setShifts(s.shifts);
+          if (s.settings) {
+            const normalizedSettings = { ...DEFAULT_SETTINGS, ...s.settings };
+            if (normalizedSettings.businessName === 'Victor Duran System work') {
+              normalizedSettings.businessName = 'Victor Duran Work system';
+            }
+            if (!normalizedSettings.currencySymbol || normalizedSettings.currencySymbol === '$') {
+              normalizedSettings.currencySymbol = 'C$';
+            }
+            setSettings(normalizedSettings);
+          }
+        }
+        setStoreHydrated(true);
+      } catch {
+        if (!active) return;
+        setPrintErrorToast('No se pudieron cargar los datos guardados del servidor.');
+      }
+    };
+
+    void loadStore();
+    return () => {
+      active = false;
+    };
+  }, [authStatus.googleUser, authStatus.appToken]);
+
+  // Persist changes to server whenever store updates after hydration
+  useEffect(() => {
+    if (!authStatus.googleUser || !authStatus.appToken || !storeHydrated) return;
+    const payload: PersistedAppState = {
+      products,
+      customers,
+      invoices,
+      shifts,
+      settings,
+    };
+    const timer = window.setTimeout(async () => {
+      try {
+        const freshToken = auth.currentUser
+          ? await auth.currentUser.getIdToken()
+          : authStatus.googleUser?.token;
+        if (!freshToken || !authStatus.appToken) return;
+        const res = await fetch('/api/store', {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${freshToken}`,
+            'X-App-Token': authStatus.appToken,
+          },
+          body: JSON.stringify({ state: payload }),
+        });
+        if (!res.ok) {
+          setPrintErrorToast('No se pudieron guardar los últimos cambios.');
+        }
+      } catch {
+        setPrintErrorToast('Error de red al guardar los cambios.');
+      }
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [authStatus.googleUser, authStatus.appToken, storeHydrated, products, customers, invoices, shifts, settings]);
+
+  const activeShift = useMemo(
+    () => shifts.find((s) => s.status === 'abierto') || null,
+    [shifts]
+  );
+
+  const queueBrowserPrint = useCallback((target: NonNullable<typeof printTarget>) => {
+    setPrintTarget(target);
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        triggerBrowserPrint();
+      });
+    });
+  }, []);
+
+  const getAuthHeaders = useCallback(async (): Promise<Record<string, string>> => {
+    const freshToken = auth.currentUser
+      ? await auth.currentUser.getIdToken()
+      : authStatus.googleUser?.token || '';
+    const headers: Record<string, string> = {};
+    if (freshToken) headers.Authorization = `Bearer ${freshToken}`;
+    if (authStatus.appToken) headers['X-App-Token'] = authStatus.appToken;
+    return headers;
+  }, [authStatus.googleUser, authStatus.appToken]);
+
+  const executeInvoicePrint = useCallback(
+    async (invoice: Invoice) => {
+      setPrintErrorToast(null);
+      if (settings.printerMode === 'python_bridge') {
+        try {
+          const bytes = buildEscPosReceipt(invoice, settings);
+          const text = formatPlainTextReceipt(invoice, settings);
+          if (settings.useRenderRelay) {
+            const headers = await getAuthHeaders();
+            await sendToRenderRelay(headers, bytes, text, invoice.folio);
+          } else {
+            await sendToPythonBridge(settings.pythonBridgeUrl, bytes, text, invoice.folio);
+          }
+          return;
+        } catch (err) {
+          setPrintErrorToast(
+            err instanceof Error
+              ? `${err.message}. Usando impresión del sistema como respaldo.`
+              : 'Servidor de impresora no disponible. Usando impresión del sistema.'
+          );
+        }
+      } else if (settings.printerMode === 'webusb' && usbDeviceRef.current) {
+        try {
+          const bytes = buildEscPosReceipt(invoice, settings);
+          await sendBytesToWebUsb(usbDeviceRef.current, bytes);
+          return;
+        } catch (err) {
+          setPrintErrorToast(
+            err instanceof Error
+              ? `${err.message} Usando impresión del sistema como respaldo.`
+              : 'Error WebUSB. Usando impresión del sistema.'
+          );
+        }
+      } else if (settings.printerMode === 'webserial' && serialPortRef.current) {
+        try {
+          const bytes = buildEscPosReceipt(invoice, settings);
+          await sendBytesToWebSerial(serialPortRef.current, bytes);
+          return;
+        } catch (err) {
+          setPrintErrorToast(
+            err instanceof Error
+              ? `${err.message} Usando impresión del sistema como respaldo.`
+              : 'Error Serial. Usando impresión del sistema.'
+          );
+        }
+      }
+      queueBrowserPrint({ kind: 'invoice', invoice });
+    },
+    [getAuthHeaders, queueBrowserPrint, settings]
+  );
+
+  const executeShiftPrint = useCallback(
+    async (shift: ShiftRecord) => {
+      setPrintErrorToast(null);
+      if (settings.printerMode === 'python_bridge') {
+        try {
+          const bytes = buildEscPosShiftReport(shift, settings);
+          const text = formatPlainTextShiftReport(shift, settings);
+          if (settings.useRenderRelay) {
+            const headers = await getAuthHeaders();
+            await sendToRenderRelay(headers, bytes, text, shift.folio);
+          } else {
+            await sendToPythonBridge(settings.pythonBridgeUrl, bytes, text, shift.folio);
+          }
+          return;
+        } catch (err) {
+          setPrintErrorToast(
+            err instanceof Error
+              ? `${err.message}. Usando impresión del sistema.`
+              : 'Servidor de impresora no disponible.'
+          );
+        }
+      } else if (settings.printerMode === 'webusb' && usbDeviceRef.current) {
+        try {
+          const bytes = buildEscPosShiftReport(shift, settings);
+          await sendBytesToWebUsb(usbDeviceRef.current, bytes);
+          return;
+        } catch {
+          // Fallback to browser print
+        }
+      } else if (settings.printerMode === 'webserial' && serialPortRef.current) {
+        try {
+          const bytes = buildEscPosShiftReport(shift, settings);
+          await sendBytesToWebSerial(serialPortRef.current, bytes);
+          return;
+        } catch {
+          // Fallback to browser print
+        }
+      }
+      queueBrowserPrint({ kind: 'shift', shift });
+    },
+    [getAuthHeaders, queueBrowserPrint, settings]
+  );
+
+  const handleIssueInvoice = (
+    payload: {
+      customer: Customer;
+      items: CartItem[];
+      globalDiscountPercent: number;
+      taxEnabled: boolean;
+      paymentMethod: PaymentMethod;
+      amountPaid: number;
+      notes: string;
+    },
+    shouldPrint: boolean
+  ) => {
+    const subtotal = payload.items.reduce((sum, item) => {
+      return sum + item.unitPrice * item.quantity * (1 - item.discountPercent / 100);
+    }, 0);
+    const discountAmount = subtotal * (payload.globalDiscountPercent / 100);
+    const taxableBase = Math.max(0, subtotal - discountAmount);
+    const taxAmount = payload.taxEnabled ? taxableBase * (settings.defaultTaxRate / 100) : 0;
+    const total = taxableBase + taxAmount;
+    const changeAmount =
+      payload.paymentMethod === 'efectivo' || payload.paymentMethod === 'mixto'
+        ? Math.max(0, payload.amountPaid - total)
+        : 0;
+
+    const snapshotItems = payload.items.map((item) => ({
+      productId: item.product.id,
+      sku: item.product.sku,
+      name: item.product.name,
+      category: item.product.category,
+      unit: item.product.unit,
+      quantity: item.quantity,
+      unitCost: Number(item.product.cost) || 0,
+      unitPrice: item.unitPrice,
+      discountPercent: item.discountPercent,
+      lineTotal: item.unitPrice * item.quantity * (1 - item.discountPercent / 100),
+    }));
+
+    const defaultOwner = authStatus.ownerName || 'Azira Arcia';
+    const newInvoice: Invoice = {
+      id: `inv-${Date.now()}`,
+      folio: padFolio(settings.folioPrefix, settings.nextFolioNumber),
+      createdAt: new Date().toISOString(),
+      customer: payload.customer,
+      items: snapshotItems,
+      subtotal,
+      globalDiscountPercent: payload.globalDiscountPercent,
+      discountAmount,
+      taxEnabled: payload.taxEnabled,
+      taxRate: settings.defaultTaxRate,
+      taxAmount,
+      total,
+      paymentMethod: payload.paymentMethod,
+      amountPaid: payload.amountPaid,
+      changeAmount,
+      notes: payload.notes,
+      ownerName: getInvoiceOwnerLabel({ items: snapshotItems, ownerName: defaultOwner }, defaultOwner),
+      archivedFromRegistry: false,
+      status: 'emitida',
+      printedVia: settings.printerMode,
+    };
+
+    setInvoices((prev) => [newInvoice, ...prev]);
+    setSettings((prev) => ({ ...prev, nextFolioNumber: prev.nextFolioNumber + 1 }));
+    setLastIssuedInvoice(newInvoice);
+
+    if (shouldPrint && settings.autoPrintOnSale) {
+      void executeInvoicePrint(newInvoice);
+    }
+  };
+
+  const handleOpenShift = (payload: {
+    ownerName: string;
+    openingCash: number;
+    notes: string;
+    printTicket: boolean;
+  }) => {
+    const nextNum = shifts.length + 1;
+    const newShift: ShiftRecord = {
+      id: `shift-${Date.now()}`,
+      folio: padFolio('TUR', nextNum),
+      ownerName: payload.ownerName,
+      openedAt: new Date().toISOString(),
+      closedAt: null,
+      openingCash: payload.openingCash,
+      countedCash: null,
+      expectedCash: null,
+      difference: null,
+      totalSales: 0,
+      invoiceCount: 0,
+      voidedCount: 0,
+      byMethod: { efectivo: 0, tarjeta: 0, transferencia: 0, mixto: 0 },
+      taxTotal: 0,
+      notes: payload.notes,
+      status: 'abierto',
+    };
+    setShifts((prev) => [newShift, ...prev]);
+    if (payload.printTicket) {
+      void executeShiftPrint(newShift);
+    }
+  };
+
+  const handleCloseShift = (payload: {
+    countedCash: number;
+    notes: string;
+    printReport: boolean;
+  }) => {
+    if (!activeShift) return;
+    const openedMs = new Date(activeShift.openedAt).getTime();
+    const shiftInvoices = invoices.filter(
+      (inv) => new Date(inv.createdAt).getTime() >= openedMs
+    );
+    const valid = shiftInvoices.filter((inv) => inv.status === 'emitida');
+    const voided = shiftInvoices.filter((inv) => inv.status === 'anulada');
+
+    const byMethod: Record<PaymentMethod, number> = {
+      efectivo: 0,
+      tarjeta: 0,
+      transferencia: 0,
+      mixto: 0,
+    };
+    let totalSales = 0;
+    let taxTotal = 0;
+
+    for (const inv of valid) {
+      totalSales += inv.total;
+      taxTotal += inv.taxAmount;
+      byMethod[inv.paymentMethod] += inv.total;
+    }
+
+    const expectedCash = activeShift.openingCash + byMethod.efectivo;
+    const closedShift: ShiftRecord = {
+      ...activeShift,
+      closedAt: new Date().toISOString(),
+      countedCash: payload.countedCash,
+      expectedCash,
+      difference: payload.countedCash - expectedCash,
+      totalSales,
+      invoiceCount: valid.length,
+      voidedCount: voided.length,
+      byMethod,
+      taxTotal,
+      notes: payload.notes || activeShift.notes,
+      status: 'cerrado',
+    };
+
+    setShifts((prev) => prev.map((s) => (s.id === activeShift.id ? closedShift : s)));
+    // Renueva y limpia el apartado de Registro al cerrar turno sin reiniciar la secuencia de folios
+    setInvoices((prev) =>
+      prev.map((inv) =>
+        inv.archivedFromRegistry ? inv : { ...inv, archivedFromRegistry: true }
+      )
+    );
+    if (payload.printReport) {
+      void executeShiftPrint(closedShift);
+    }
+  };
+
+  const handleVoidInvoice = (invoiceId: string) => {
+    const target = invoices.find((i) => i.id === invoiceId);
+    if (!target || target.status === 'anulada') return;
+
+    setInvoices((prev) =>
+      prev.map((inv) => (inv.id === invoiceId ? { ...inv, status: 'anulada' } : inv))
+    );
+  };
+
+  const handleSaveProduct = (product: Product) => {
+    setProducts((prev) => {
+      const exists = prev.some((p) => p.id === product.id);
+      if (exists) {
+        return prev.map((p) => (p.id === product.id ? product : p));
+      }
+      return [product, ...prev];
+    });
+  };
+
+  const handleDeleteProduct = (productId: string) => {
+    setProducts((prev) => prev.filter((p) => p.id !== productId));
+  };
+
+  const handleAddCustomer = (customer: Customer) => {
+    setCustomers((prev) => [...prev, customer]);
+  };
+
+  const handleConnectWebUsb = async () => {
+    const device = await connectWebUsbPrinter();
+    usbDeviceRef.current = device;
+    setConnectedPrinter({
+      mode: 'webusb',
+      label: device.productName || `USB ${device.vendorId.toString(16)}`,
+      connectedAt: new Date().toISOString(),
+    });
+  };
+
+  const handleConnectWebSerial = async (baudRate: number) => {
+    const port = await connectWebSerialPrinter(baudRate);
+    serialPortRef.current = port;
+    setConnectedPrinter({
+      mode: 'webserial',
+      label: `Puerto Serial (${baudRate} bps)`,
+      connectedAt: new Date().toISOString(),
+    });
+  };
+
+  const handleDisconnectHardware = async () => {
+    try {
+      if (usbDeviceRef.current) {
+        await usbDeviceRef.current.close();
+        usbDeviceRef.current = null;
+      }
+      if (serialPortRef.current) {
+        await serialPortRef.current.close();
+        serialPortRef.current = null;
+      }
+    } catch {
+      // Ignore close errors
+    }
+    setConnectedPrinter(null);
+  };
+
+  const handlePrintTestPage = async () => {
+    if (settings.printerMode === 'python_bridge') {
+      const bytes = buildEscPosTestPage(settings);
+      const text = `PRUEBA DE IMPRESION - ${settings.businessName}`;
+      if (settings.useRenderRelay) {
+        const headers = await getAuthHeaders();
+        await sendToRenderRelay(headers, bytes, text, 'Prueba_Impresora');
+      } else {
+        await sendToPythonBridge(
+          settings.pythonBridgeUrl,
+          bytes,
+          text,
+          'Prueba_Impresora'
+        );
+      }
+      return;
+    }
+    if (settings.printerMode === 'webusb' && usbDeviceRef.current) {
+      const bytes = buildEscPosTestPage(settings);
+      await sendBytesToWebUsb(usbDeviceRef.current, bytes);
+      return;
+    }
+    if (settings.printerMode === 'webserial' && serialPortRef.current) {
+      const bytes = buildEscPosTestPage(settings);
+      await sendBytesToWebSerial(serialPortRef.current, bytes);
+      return;
+    }
+
+    const testInvoice: Invoice = {
+      id: 'test-print',
+      folio: 'PRUEBA-001',
+      createdAt: new Date().toISOString(),
+      customer: {
+        id: 'test-cust',
+        name: 'Prueba de Impresión',
+        taxId: '000000000',
+        phone: '',
+        email: '',
+        address: 'Mostrador',
+      },
+      items: [
+        {
+          productId: 'prod-1',
+          sku: 'PAL-001',
+          name: 'Paleta de Fresa con Crema',
+          category: 'popsicle',
+          unit: 'Pieza',
+          quantity: 1,
+          unitPrice: 28,
+          discountPercent: 0,
+          lineTotal: 28,
+        },
+        {
+          productId: 'prod-10',
+          sku: 'GOL-201',
+          name: 'Gomitas Ácidas Surtidas',
+          category: 'candy',
+          unit: 'Bolsa 150g',
+          quantity: 2,
+          unitPrice: 25,
+          discountPercent: 0,
+          lineTotal: 50,
+        },
+      ],
+      subtotal: 78,
+      globalDiscountPercent: 0,
+      discountAmount: 0,
+      taxEnabled: false,
+      taxRate: settings.defaultTaxRate,
+      taxAmount: 0,
+      total: 78,
+      paymentMethod: 'efectivo',
+      amountPaid: 78,
+      changeAmount: 0,
+      notes: '',
+      ownerName: authStatus.ownerName || 'Azira Arcia',
+      status: 'emitida',
+      printedVia: settings.printerMode,
+    };
+    queueBrowserPrint({ kind: 'invoice', invoice: testInvoice });
+  };
+
+  if (authStatus.checkingGoogle) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
+        <p className="text-sm font-medium text-slate-600">Cargando sistema seguro...</p>
+      </div>
+    );
+  }
+
+  if (!authStatus.googleUser || !authStatus.appToken) {
+    return (
+      <MotionConfig reducedMotion="user">
+        <LoginScreen
+          googleUser={authStatus.googleUser}
+          needsSetup={authStatus.needsSetup}
+          checkingAppAuth={authStatus.checkingAppAuth}
+          onGoogleSignedIn={async ({ token, email }) => {
+            setAuthStatus((prev) => ({
+              ...prev,
+              checkingAppAuth: true,
+              googleUser: { email, token },
+            }));
+            try {
+              const res = await fetch('/api/app-auth/status', {
+                headers: { Authorization: `Bearer ${token}` },
+              });
+              const data = (await res.json()) as {
+                needsSetup?: boolean;
+                ownerName?: string;
+              };
+              setAuthStatus((prev) => ({
+                ...prev,
+                checkingAppAuth: false,
+                needsSetup: Boolean(data.needsSetup),
+                ownerName: data.ownerName || 'Azira Arcia',
+              }));
+            } catch {
+              setAuthStatus((prev) => ({
+                ...prev,
+                checkingAppAuth: false,
+              }));
+            }
+          }}
+          onSwitchGoogleAccount={() => {
+            setStoreHydrated(false);
+            void signOut(auth);
+            setAuthStatus((prev) => ({
+              ...prev,
+              googleUser: null,
+              appToken: null,
+              username: null,
+            }));
+          }}
+          onAppAuthenticated={({ appToken, username, ownerName }) =>
+            setAuthStatus((prev) => ({
+              ...prev,
+              needsSetup: false,
+              appToken,
+              username,
+              ownerName,
+            }))
+          }
+        />
+      </MotionConfig>
+    );
+  }
+
+  return (
+    <MotionConfig reducedMotion="user">
+      <div id="app-shell" className="min-h-screen flex flex-col bg-slate-50 text-slate-950">
+        <TopBar
+          activeTab={activeTab}
+          activeShift={activeShift}
+          onSelectTab={setActiveTab}
+          onOpenShiftModal={() => setIsShiftModalOpen(true)}
+        />
+
+        {/* Active Shift Status Strip */}
+        <div className="bg-white border-b border-slate-200">
+          <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-2.5 text-slate-800">
+              <span className="font-bold text-slate-950">
+                Dueña: {authStatus.ownerName}
+              </span>
+              <span aria-hidden="true" className="text-slate-400">·</span>
+              {activeShift ? (
+                <span className="text-emerald-800 font-semibold">
+                  Turno {activeShift.folio} abierto desde {formatDateTime(activeShift.openedAt)}
+                </span>
+              ) : (
+                <span className="text-amber-800 font-semibold">
+                  Sin turno abierto (haz clic en Abrir Turno para iniciar caja)
+                </span>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setStoreHydrated(false);
+                void signOut(auth);
+                setAuthStatus((prev) => ({
+                  ...prev,
+                  googleUser: null,
+                  appToken: null,
+                  username: null,
+                }));
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 hover:border-rose-500 hover:text-rose-800 hover:bg-rose-50 font-semibold transition-colors"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Cerrar Sesión ({authStatus.username})
+            </button>
+          </div>
+        </div>
+
+        {printErrorToast && (
+          <div className="max-w-[1440px] w-full mx-auto px-4 sm:px-6 pt-6">
+            <div className="flex items-center justify-between gap-3 bg-amber-50 border border-amber-300 text-amber-950 px-4 py-3 rounded-xl text-xs font-semibold">
+              <span>{printErrorToast}</span>
+              <button
+                type="button"
+                onClick={() => setPrintErrorToast(null)}
+                className="p-1.5 border border-amber-300 bg-white hover:bg-amber-100 rounded-md"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        <main className="flex-1 py-2">
+          <AnimatePresence mode="wait">
+            <motion.div
+              key={activeTab}
+              initial={{ opacity: 0, y: 6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -4 }}
+              transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+            >
+              {activeTab === 'facturacion' && (
+                <PosTerminal
+                  products={products}
+                  customers={customers}
+                  invoices={invoices}
+                  settings={settings}
+                  connectedPrinter={connectedPrinter}
+                  lastIssuedInvoice={lastIssuedInvoice}
+                  onToggleSound={() =>
+                    setSettings((s) => ({ ...s, soundEnabled: !s.soundEnabled }))
+                  }
+                  onGoToCatalog={() => setActiveTab('configuracion')}
+                  onAddCustomer={handleAddCustomer}
+                  onIssueInvoice={handleIssueInvoice}
+                  onReprintInvoice={(inv) => void executeInvoicePrint(inv)}
+                  onPreviewDraft={(draft) => setModalPreviewInvoice(draft)}
+                  onDismissLastInvoice={() => setLastIssuedInvoice(null)}
+                />
+              )}
+
+              {activeTab === 'configuracion' && (
+                <CatalogManager
+                  products={products}
+                  settings={settings}
+                  onSaveProduct={handleSaveProduct}
+                  onDeleteProduct={handleDeleteProduct}
+                />
+              )}
+
+              {activeTab === 'registro' && (
+                <InvoiceHistory
+                  invoices={invoices}
+                  settings={settings}
+                  onViewInvoice={(inv) => setModalPreviewInvoice(inv)}
+                  onReprintInvoice={(inv) => void executeInvoicePrint(inv)}
+                  onVoidInvoice={handleVoidInvoice}
+                />
+              )}
+
+              {activeTab === 'semanal' && (
+                <WeeklyDashboard
+                  invoices={invoices}
+                  products={products}
+                  shifts={shifts}
+                  settings={settings}
+                  ownerName={authStatus.ownerName}
+                  onReprintShift={(shift) => void executeShiftPrint(shift)}
+                />
+              )}
+
+              {activeTab === 'impresora' && (
+                <PrinterSettings
+                  settings={settings}
+                  connectedPrinter={connectedPrinter}
+                  onUpdateSettings={setSettings}
+                  onConnectWebUsb={handleConnectWebUsb}
+                  onConnectWebSerial={handleConnectWebSerial}
+                  onDisconnectHardware={handleDisconnectHardware}
+                  onPrintTestPage={handlePrintTestPage}
+                  onGetAuthHeaders={getAuthHeaders}
+                />
+              )}
+            </motion.div>
+          </AnimatePresence>
+        </main>
+
+        {/* Quiet Footer */}
+        <footer className="border-t border-slate-200 bg-white mt-10">
+          <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-5 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs font-medium text-slate-700">
+            <span className="text-slate-900 font-semibold">
+              {settings.businessName} · Dueña: {authStatus.ownerName}
+            </span>
+            <span>
+              Impresora:{' '}
+              {connectedPrinter
+                ? connectedPrinter.label
+                : settings.printerMode === 'python_bridge'
+                ? 'Servidor Local USB'
+                : `Sistema (${settings.paperWidth})`}
+            </span>
+          </div>
+        </footer>
+
+        {/* Invoice Preview Modal */}
+        {modalPreviewInvoice && (
+          <div
+            className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="preview-modal-title"
+          >
+            <div className="bg-slate-100 border border-slate-300 rounded-xl w-full max-w-2xl max-h-[90vh] flex flex-col overflow-hidden shadow-xl">
+              <div className="flex items-center justify-between px-6 py-4 bg-white border-b border-slate-200">
+                <h2
+                  id="preview-modal-title"
+                  className="font-display text-lg sm:text-xl font-extrabold text-slate-950"
+                >
+                  Vista previa · {modalPreviewInvoice.folio}
+                </h2>
+                <div className="flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => void executeInvoicePrint(modalPreviewInvoice)}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-rose-600 border border-rose-800 hover:bg-rose-700 rounded-lg"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    Imprimir
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setModalPreviewInvoice(null)}
+                    className="p-1.5 border border-slate-300 bg-white text-slate-700 hover:text-slate-950 hover:border-slate-400 rounded-md"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+              <div className="p-6 overflow-y-auto">
+                <ReceiptPreview invoice={modalPreviewInvoice} settings={settings} />
+              </div>
+            </div>
+          </div>
+        )}
+
+        <ShiftModal
+          isOpen={isShiftModalOpen}
+          activeShift={activeShift}
+          shifts={shifts}
+          invoices={invoices}
+          settings={settings}
+          onClose={() => setIsShiftModalOpen(false)}
+          onOpenShift={handleOpenShift}
+          onCloseShift={handleCloseShift}
+          onReprintShift={(s) => void executeShiftPrint(s)}
+        />
+      </div>
+
+      {/* Print-only Portal */}
+      <div id="printable-receipt-portal" aria-hidden="true">
+        {printTarget?.kind === 'invoice' && (
+          <ReceiptPreview invoice={printTarget.invoice} settings={settings} isPrintView />
+        )}
+
+        {printTarget?.kind === 'shift' && (
+          <div
+            className={`bg-white text-black font-mono mx-auto p-2 ${
+              settings.paperWidth === '58mm'
+                ? 'receipt-paper-58mm'
+                : settings.paperWidth === '80mm'
+                ? 'receipt-paper-80mm'
+                : 'receipt-paper-carta'
+            }`}
+          >
+            <div className="text-center border-b border-dashed border-black pb-2 mb-2">
+              <p className="font-bold text-sm">{settings.businessName}</p>
+              <p className="text-xs font-bold mt-1">
+                {printTarget.shift.status === 'abierto'
+                  ? 'REPORTE DE APERTURA DE TURNO'
+                  : 'REPORTE DE CIERRE DE TURNO'}
+              </p>
+              <p className="text-[11px]">Folio: {printTarget.shift.folio}</p>
+            </div>
+
+            <div className="space-y-1 text-xs border-b border-dashed border-black pb-2 mb-2">
+              <p className="font-bold">Dueña: {printTarget.shift.ownerName}</p>
+              <p className="tabular-nums">
+                Apertura: {formatDateTime(printTarget.shift.openedAt)}
+              </p>
+              {printTarget.shift.closedAt && (
+                <p className="tabular-nums">
+                  Cierre: {formatDateTime(printTarget.shift.closedAt)}
+                </p>
+              )}
+            </div>
+
+            <div className="space-y-1 text-xs border-b border-dashed border-black pb-2 mb-2">
+              <div className="flex justify-between">
+                <span>Fondo inicial:</span>
+                <span>
+                  {formatCurrency(printTarget.shift.openingCash, settings.currencySymbol)}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span>Facturas emitidas:</span>
+                <span>{printTarget.shift.invoiceCount}</span>
+              </div>
+              <div className="flex justify-between">
+                <span>Facturas anuladas:</span>
+                <span>{printTarget.shift.voidedCount}</span>
+              </div>
+            </div>
+
+            <div className="space-y-1 text-xs border-b border-dashed border-black pb-2 mb-2">
+              {(['efectivo', 'tarjeta', 'transferencia', 'mixto'] as const).map((m) => (
+                <div key={m} className="flex justify-between">
+                  <span>{PAYMENT_METHOD_LABELS[m]}:</span>
+                  <span>
+                    {formatCurrency(
+                      printTarget.shift.byMethod[m] || 0,
+                      settings.currencySymbol
+                    )}
+                  </span>
+                </div>
+              ))}
+              <div className="flex justify-between text-sm font-bold pt-1 border-t border-dashed border-black">
+                <span>VENTA TOTAL:</span>
+                <span>
+                  {formatCurrency(printTarget.shift.totalSales, settings.currencySymbol)}
+                </span>
+              </div>
+            </div>
+
+            {printTarget.shift.status === 'cerrado' &&
+              printTarget.shift.expectedCash !== null &&
+              printTarget.shift.countedCash !== null && (
+                <div className="space-y-1 text-xs border-b border-dashed border-black pb-2 mb-2">
+                  <div className="flex justify-between">
+                    <span>Efectivo esperado:</span>
+                    <span>
+                      {formatCurrency(printTarget.shift.expectedCash, settings.currencySymbol)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>Efectivo contado:</span>
+                    <span>
+                      {formatCurrency(printTarget.shift.countedCash, settings.currencySymbol)}
+                    </span>
+                  </div>
+                  <div className="flex justify-between font-bold">
+                    <span>Diferencia:</span>
+                    <span>
+                      {formatCurrency(printTarget.shift.difference || 0, settings.currencySymbol)}
+                    </span>
+                  </div>
+                </div>
+              )}
+
+            {printTarget.shift.notes && (
+              <p className="text-[11px] mb-3">Notas: {printTarget.shift.notes}</p>
+            )}
+
+            <div className="text-center text-xs pt-6">
+              <p>____________________________</p>
+              <p className="mt-1 font-semibold">Firma: {printTarget.shift.ownerName}</p>
+            </div>
+          </div>
+        )}
+      </div>
+    </MotionConfig>
+  );
+}
