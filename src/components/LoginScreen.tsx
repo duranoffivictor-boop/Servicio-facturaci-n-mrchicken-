@@ -6,9 +6,12 @@ import { auth, googleAuthProvider } from '../lib/firebase';
 
 interface LoginScreenProps {
   googleUser: { email: string; token: string } | null;
+  skippedGoogle: boolean;
   needsSetup: boolean;
   checkingAppAuth: boolean;
   onGoogleSignedIn: (payload: { token: string; email: string }) => void;
+  onSkipGoogle: () => void;
+  onUseGoogle: () => void;
   onSwitchGoogleAccount: () => void;
   onAppAuthenticated: (payload: {
     appToken: string;
@@ -19,9 +22,12 @@ interface LoginScreenProps {
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({
   googleUser,
+  skippedGoogle,
   needsSetup,
   checkingAppAuth,
   onGoogleSignedIn,
+  onSkipGoogle,
+  onUseGoogle,
   onSwitchGoogleAccount,
   onAppAuthenticated,
 }) => {
@@ -58,7 +64,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
   const handleCredentialSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!googleUser) return;
+    if (!googleUser && !skippedGoogle) return;
     setError(null);
 
     if (needsSetup && password !== confirmPassword) {
@@ -68,17 +74,24 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
     setLoading(true);
     try {
-      const freshToken = auth.currentUser
-        ? await auth.currentUser.getIdToken()
-        : googleUser.token;
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
 
-      const endpoint = needsSetup ? '/api/app-auth/setup' : '/api/app-auth/login';
+      let endpoint = '';
+      if (googleUser) {
+        const freshToken = auth.currentUser
+          ? await auth.currentUser.getIdToken()
+          : googleUser.token;
+        headers.Authorization = `Bearer ${freshToken}`;
+        endpoint = needsSetup ? '/api/app-auth/setup' : '/api/app-auth/login';
+      } else {
+        endpoint = needsSetup ? '/api/app-auth/direct-setup' : '/api/app-auth/direct-login';
+      }
+
       const res = await fetch(endpoint, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${freshToken}`,
-        },
+        headers,
         body: JSON.stringify({ username: username.trim(), password }),
       });
 
@@ -123,7 +136,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           <div className="flex items-center gap-2.5 text-rose-800 mb-2.5">
             <ShieldCheck className="w-5 h-5" />
             <span className="text-xs font-bold tracking-wider">
-              {googleUser ? 'PASO 2 DE 2 · VERIFICACIÓN DE ACCESO' : 'PASO 1 DE 2 · ACCESO CON GOOGLE'}
+              {googleUser
+                ? 'PASO 2 DE 2 · VERIFICACIÓN DE ACCESO'
+                : skippedGoogle
+                ? 'ACCESO DIRECTO · USUARIO Y CONTRASEÑA'
+                : 'PASO 1 DE 2 · ACCESO CON GOOGLE'}
             </span>
           </div>
           <h1 className="font-display text-2xl sm:text-3xl font-extrabold text-slate-950 tracking-tight leading-tight">
@@ -134,10 +151,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           </p>
         </div>
 
-        {!googleUser ? (
+        {!googleUser && !skippedGoogle ? (
           <div className="p-7 space-y-5">
             <p className="text-sm text-slate-800 font-medium leading-relaxed">
-              Primero inicia sesión con tu cuenta de Google. Después te pediremos tu usuario y contraseña del sistema.
+              Inicia sesión con tu cuenta de Google o salta este paso para entrar directamente con tu usuario y contraseña del sistema.
             </p>
 
             {error && (
@@ -175,6 +192,25 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               </svg>
               <span>{loading ? 'Conectando con Google...' : 'Continuar con Google'}</span>
             </button>
+
+            <div className="relative flex items-center py-1">
+              <div className="flex-grow border-t border-slate-200" />
+              <span className="mx-3 text-xs font-bold text-slate-500 uppercase">o</span>
+              <div className="flex-grow border-t border-slate-200" />
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setError(null);
+                onSkipGoogle();
+              }}
+              disabled={loading}
+              className="w-full py-3 px-4 inline-flex items-center justify-center gap-2 text-sm font-bold text-slate-900 bg-slate-100 border border-slate-400 hover:bg-slate-200 hover:border-slate-600 disabled:opacity-60 rounded-xl transition-colors"
+            >
+              <Lock className="w-4 h-4 text-slate-700" />
+              <span>Saltar paso de Google</span>
+            </button>
           </div>
         ) : checkingAppAuth ? (
           <div className="p-7 text-center">
@@ -182,25 +218,46 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           </div>
         ) : (
           <form onSubmit={(e) => void handleCredentialSubmit(e)} className="p-7 space-y-5">
-            <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 bg-emerald-50 border border-emerald-300 rounded-lg text-xs">
-              <div className="min-w-0">
-                <p className="font-bold text-emerald-950">Cuenta Google conectada</p>
-                <p className="text-emerald-900 truncate font-medium">{googleUser.email}</p>
+            {googleUser ? (
+              <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 bg-emerald-50 border border-emerald-300 rounded-lg text-xs">
+                <div className="min-w-0">
+                  <p className="font-bold text-emerald-950">Cuenta Google conectada</p>
+                  <p className="text-emerald-900 truncate font-medium">{googleUser.email}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setError(null);
+                    setPassword('');
+                    setConfirmPassword('');
+                    onSwitchGoogleAccount();
+                  }}
+                  className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-emerald-400 bg-white text-emerald-950 hover:bg-emerald-100 font-semibold"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  Cambiar
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setError(null);
-                  setPassword('');
-                  setConfirmPassword('');
-                  onSwitchGoogleAccount();
-                }}
-                className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-emerald-400 bg-white text-emerald-950 hover:bg-emerald-100 font-semibold"
-              >
-                <LogOut className="w-3.5 h-3.5" />
-                Cambiar
-              </button>
-            </div>
+            ) : (
+              <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 bg-slate-100 border border-slate-300 rounded-lg text-xs">
+                <div className="min-w-0">
+                  <p className="font-bold text-slate-950">Acceso directo sin Google</p>
+                  <p className="text-slate-700 font-medium">Ingresa con tu usuario y contraseña</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setError(null);
+                    setPassword('');
+                    setConfirmPassword('');
+                    onUseGoogle();
+                  }}
+                  className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-400 bg-white text-slate-950 hover:bg-slate-50 font-semibold"
+                >
+                  Usar Google
+                </button>
+              </div>
+            )}
 
             {needsSetup ? (
               <div className="p-3.5 bg-sky-50 border border-sky-300 rounded-lg text-xs text-sky-950 leading-relaxed">

@@ -2,13 +2,17 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import express, { type NextFunction, type Response } from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { adminAuth } from './src/lib/firebase-admin.ts';
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import {
+  findAppCredentialByUsername,
   getAppCredentialForUser,
+  getFirstAppCredential,
   upsertAppCredentialForUser,
   type AppCredentialRecord,
 } from './src/db/credentials.ts';
+import { getOrCreateUser } from './src/db/users.ts';
 import {
   getPosStateForUser,
   savePosStateForUser,
@@ -167,10 +171,9 @@ function signAppUnlockToken(uid: string, username: string): string {
   return `${payloadB64}.${sig}`;
 }
 
-function verifyAppUnlockToken(
-  token: string,
-  expectedUid: string
-): { sub: string; owner: string } | null {
+function verifyAppUnlockTokenPayload(
+  token: string
+): { uid: string; sub: string; owner: string } | null {
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [payloadB64, sigB64] = parts;
@@ -192,12 +195,20 @@ function verifyAppUnlockToken(
       owner: string;
       exp: number;
     };
-    if (!parsed.exp || Date.now() > parsed.exp) return null;
-    if (parsed.uid !== expectedUid) return null;
-    return { sub: parsed.sub, owner: parsed.owner };
+    if (!parsed.exp || Date.now() > parsed.exp || !parsed.uid || !parsed.sub) return null;
+    return { uid: parsed.uid, sub: parsed.sub, owner: parsed.owner || 'Azira Arcia' };
   } catch {
     return null;
   }
+}
+
+function verifyAppUnlockToken(
+  token: string,
+  expectedUid: string
+): { sub: string; owner: string } | null {
+  const payload = verifyAppUnlockTokenPayload(token);
+  if (!payload || payload.uid !== expectedUid) return null;
+  return { sub: payload.sub, owner: payload.owner };
 }
 
 async function resolveOrMigrateCredential(uid: string): Promise<AppCredentialRecord | null> {
@@ -210,17 +221,30 @@ async function resolveOrMigrateCredential(uid: string): Promise<AppCredentialRec
   return upsertAppCredentialForUser(uid, legacy.username, legacy.salt, legacy.hash);
 }
 
-interface UnlockedRequest extends AuthRequest {
-  appSession?: { sub: string; owner: string };
+const LOCAL_OWNER_UID = 'pos-owner-local';
+const LOCAL_OWNER_EMAIL = 'local@victorduran.pos';
+
+async function resolveOrMigrateFirstCredential(): Promise<AppCredentialRecord | null> {
+  const existing = await getFirstAppCredential();
+  if (existing) return existing;
+
+  const legacy = readLegacyAdminRecord();
+  if (!legacy) return null;
+
+  await getOrCreateUser(LOCAL_OWNER_UID, LOCAL_OWNER_EMAIL);
+  return upsertAppCredentialForUser(LOCAL_OWNER_UID, legacy.username, legacy.salt, legacy.hash);
 }
 
-function requireAppUnlock(req: UnlockedRequest, res: Response, next: NextFunction): void {
-  const uid = req.user?.uid;
-  if (!uid) {
-    res.status(401).json({ error: 'Sesión de Google requerida' });
-    return;
-  }
+interface PosSessionRequest extends Request {
+  posUid?: string;
+  appSession?: { uid: string; sub: string; owner: string };
+}
 
+async function requirePosSession(
+  req: PosSessionRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
   const rawHeader = req.headers['x-app-token'];
   const appToken = typeof rawHeader === 'string' ? rawHeader.trim() : '';
   if (!appToken) {
@@ -228,13 +252,32 @@ function requireAppUnlock(req: UnlockedRequest, res: Response, next: NextFunctio
     return;
   }
 
-  const verified = verifyAppUnlockToken(appToken, uid);
-  if (!verified) {
-    res.status(401).json({ error: 'La verificación de usuario y contraseña expiró.' });
+  const appSession = verifyAppUnlockTokenPayload(appToken);
+  if (!appSession) {
+    res.status(401).json({ error: 'Tu sesión expiró. Inicia sesión nuevamente.' });
     return;
   }
 
-  req.appSession = verified;
+  // If a Google Firebase token is also supplied, enforce that both tokens belong to the same user
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const firebaseToken = authHeader.slice(7).trim();
+    if (firebaseToken) {
+      try {
+        const decoded = await adminAuth.verifyIdToken(firebaseToken);
+        if (decoded.uid !== appSession.uid) {
+          res.status(401).json({ error: 'La cuenta de Google no coincide con la sesión activa.' });
+          return;
+        }
+      } catch {
+        res.status(401).json({ error: 'Sesión de Google inválida o expirada.' });
+        return;
+      }
+    }
+  }
+
+  req.posUid = appSession.uid;
+  req.appSession = appSession;
   next();
 }
 
@@ -392,9 +435,167 @@ async function startServer() {
     }
   });
 
-  // Protected POS store endpoints (require both Google Auth and verified POS credentials)
-  app.get('/api/store', requireAuth, requireAppUnlock, async (req: UnlockedRequest, res: Response) => {
-    const uid = req.user?.uid;
+  // Direct POS credential status (when user skips Google Sign-In)
+  app.get('/api/app-auth/direct-status', async (req: Request, res: Response) => {
+    try {
+      const envAdmin = getEnvAdminConfig();
+      const stored = envAdmin ? null : await resolveOrMigrateFirstCredential();
+      const needsSetup = !envAdmin && !stored;
+
+      const rawHeader = req.headers['x-app-token'];
+      const appToken = typeof rawHeader === 'string' ? rawHeader.trim() : '';
+      const session = appToken ? verifyAppUnlockTokenPayload(appToken) : null;
+
+      res.json({
+        needsSetup,
+        unlocked: Boolean(session),
+        username: session?.sub || null,
+        ownerName: session?.owner || 'Azira Arcia',
+      });
+    } catch (error) {
+      console.error('Failed to check direct app auth status:', error);
+      res.status(500).json({ error: 'Error al consultar el estado de acceso.' });
+    }
+  });
+
+  // One-time direct setup when skipping Google Sign-In
+  app.post('/api/app-auth/direct-setup', async (req: Request, res: Response) => {
+    try {
+      const envAdmin = getEnvAdminConfig();
+      const existing = envAdmin ? null : await resolveOrMigrateFirstCredential();
+      if (envAdmin || existing) {
+        res.status(409).json({ error: 'La cuenta de acceso ya fue configurada.' });
+        return;
+      }
+
+      const body = req.body as { username?: unknown; password?: unknown };
+      const username = typeof body.username === 'string' ? body.username.trim() : '';
+      const password = typeof body.password === 'string' ? body.password : '';
+
+      if (username.length < 3 || username.length > 40) {
+        res.status(400).json({ error: 'El usuario debe tener entre 3 y 40 caracteres.' });
+        return;
+      }
+      if (password.length < 6 || password.length > 100) {
+        res.status(400).json({ error: 'La contraseña debe tener al menos 6 caracteres.' });
+        return;
+      }
+
+      await getOrCreateUser(LOCAL_OWNER_UID, LOCAL_OWNER_EMAIL);
+      const { salt, hash } = hashPassword(password);
+      await upsertAppCredentialForUser(LOCAL_OWNER_UID, username, salt, hash);
+
+      const appToken = signAppUnlockToken(LOCAL_OWNER_UID, username);
+      res.status(201).json({
+        appToken,
+        username,
+        ownerName: 'Azira Arcia',
+      });
+    } catch (error) {
+      console.error('Failed to set up direct app credentials:', error);
+      res.status(500).json({ error: 'No se pudo guardar el usuario y contraseña.' });
+    }
+  });
+
+  // Direct login with username and password (skipping Google Sign-In)
+  app.post('/api/app-auth/direct-login', async (req: Request, res: Response) => {
+    const attemptKey = `direct:${req.ip || 'unknown'}`;
+    const now = Date.now();
+    const attempt = loginAttempts.get(attemptKey);
+    if (attempt && attempt.lockedUntil > now) {
+      const waitSecs = Math.ceil((attempt.lockedUntil - now) / 1000);
+      res.status(429).json({
+        error: `Demasiados intentos fallidos. Espera ${waitSecs} segundos antes de reintentar.`,
+      });
+      return;
+    }
+
+    const body = req.body as { username?: unknown; password?: unknown };
+    const username = typeof body.username === 'string' ? body.username.trim() : '';
+    const password = typeof body.password === 'string' ? body.password : '';
+
+    if (!username || !password) {
+      res.status(400).json({ error: 'Ingresa tu usuario y contraseña.' });
+      return;
+    }
+
+    try {
+      let valid = false;
+      let targetUid = LOCAL_OWNER_UID;
+      let resolvedUsername = username;
+
+      const envAdmin = getEnvAdminConfig();
+      if (envAdmin) {
+        const userMatch = constantTimeStringEqual(
+          username.toLowerCase(),
+          envAdmin.username.toLowerCase()
+        );
+        const passMatch = constantTimeStringEqual(password, envAdmin.passcode);
+        valid = userMatch && passMatch;
+        if (valid) {
+          const existing = await getFirstAppCredential();
+          targetUid = existing?.userUid || LOCAL_OWNER_UID;
+          if (targetUid === LOCAL_OWNER_UID) {
+            await getOrCreateUser(LOCAL_OWNER_UID, LOCAL_OWNER_EMAIL);
+          }
+          resolvedUsername = envAdmin.username;
+        }
+      } else {
+        let stored = await findAppCredentialByUsername(username);
+        if (!stored) {
+          const anyStored = await resolveOrMigrateFirstCredential();
+          if (!anyStored) {
+            res.status(409).json({ error: 'Debes registrar tu usuario y contraseña primero.' });
+            return;
+          }
+          if (
+            constantTimeStringEqual(username.toLowerCase(), anyStored.username.toLowerCase())
+          ) {
+            stored = anyStored;
+          }
+        }
+
+        if (stored) {
+          const userMatch = constantTimeStringEqual(
+            username.toLowerCase(),
+            stored.username.toLowerCase()
+          );
+          const passMatch = verifyPassword(password, stored.salt, stored.hash);
+          valid = userMatch && passMatch;
+          if (valid) {
+            targetUid = stored.userUid;
+            resolvedUsername = stored.username;
+          }
+        }
+      }
+
+      if (!valid) {
+        const currentFailures = (attempt?.failures || 0) + 1;
+        const lockedUntil = currentFailures >= 5 ? now + 2 * 60 * 1000 : 0;
+        loginAttempts.set(attemptKey, {
+          failures: currentFailures >= 5 ? 0 : currentFailures,
+          lockedUntil,
+        });
+        res.status(401).json({ error: 'Usuario o contraseña incorrectos.' });
+        return;
+      }
+
+      loginAttempts.delete(attemptKey);
+      const appToken = signAppUnlockToken(targetUid, resolvedUsername);
+      res.json({
+        appToken,
+        username: resolvedUsername,
+        ownerName: 'Azira Arcia',
+      });
+    } catch (error) {
+      console.error('Failed to verify direct app credentials:', error);
+      res.status(500).json({ error: 'Error al validar tus credenciales.' });
+    }
+  });
+
+  // Protected POS store endpoints (accepts Google+Password or direct Password session)
+  app.get('/api/store', requirePosSession, async (req: PosSessionRequest, res: Response) => {
+    const uid = req.posUid;
     if (!uid) {
       res.status(401).json({ error: 'Usuario no autenticado' });
       return;
@@ -428,8 +629,8 @@ async function startServer() {
     }
   });
 
-  app.put('/api/store', requireAuth, requireAppUnlock, async (req: UnlockedRequest, res: Response) => {
-    const uid = req.user?.uid;
+  app.put('/api/store', requirePosSession, async (req: PosSessionRequest, res: Response) => {
+    const uid = req.posUid;
     if (!uid) {
       res.status(401).json({ error: 'Usuario no autenticado' });
       return;
@@ -467,8 +668,8 @@ async function startServer() {
   });
 
   // Render Printer Relay endpoints (lets Render web app send ESC/POS jobs to local USB server.js)
-  app.get('/api/printer-relay/config', requireAuth, requireAppUnlock, async (req: UnlockedRequest, res: Response) => {
-    const uid = req.user?.uid;
+  app.get('/api/printer-relay/config', requirePosSession, async (req: PosSessionRequest, res: Response) => {
+    const uid = req.posUid;
     if (!uid) {
       res.status(401).json({ error: 'Usuario no autenticado' });
       return;
@@ -490,8 +691,8 @@ async function startServer() {
     }
   });
 
-  app.post('/api/printer-relay/rotate', requireAuth, requireAppUnlock, async (req: UnlockedRequest, res: Response) => {
-    const uid = req.user?.uid;
+  app.post('/api/printer-relay/rotate', requirePosSession, async (req: PosSessionRequest, res: Response) => {
+    const uid = req.posUid;
     if (!uid) {
       res.status(401).json({ error: 'Usuario no autenticado' });
       return;
@@ -513,8 +714,8 @@ async function startServer() {
     }
   });
 
-  app.post('/api/printer-relay/enqueue', requireAuth, requireAppUnlock, async (req: UnlockedRequest, res: Response) => {
-    const uid = req.user?.uid;
+  app.post('/api/printer-relay/enqueue', requirePosSession, async (req: PosSessionRequest, res: Response) => {
+    const uid = req.posUid;
     if (!uid) {
       res.status(401).json({ error: 'Usuario no autenticado' });
       return;

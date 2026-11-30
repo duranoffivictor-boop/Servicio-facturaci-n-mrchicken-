@@ -1,4 +1,4 @@
-import { eq } from 'drizzle-orm';
+import { asc, eq, sql } from 'drizzle-orm';
 import { db } from './index.ts';
 import { appCredentials } from './schema.ts';
 
@@ -29,6 +29,55 @@ export async function getAppCredentialForUser(
   } catch (error) {
     console.error('Database query failed in getAppCredentialForUser:', error);
     throw new Error('No se pudieron verificar las credenciales de acceso.', {
+      cause: error,
+    });
+  }
+}
+
+export async function findAppCredentialByUsername(
+  username: string
+): Promise<AppCredentialRecord | null> {
+  try {
+    const rows = await db
+      .select()
+      .from(appCredentials)
+      .where(sql`lower(${appCredentials.username}) = lower(${username})`)
+      .orderBy(asc(appCredentials.id))
+      .limit(1);
+
+    if (rows.length === 0) return null;
+    return {
+      userUid: rows[0].userUid,
+      username: rows[0].username,
+      salt: rows[0].salt,
+      hash: rows[0].hash,
+    };
+  } catch (error) {
+    console.error('Database query failed in findAppCredentialByUsername:', error);
+    throw new Error('No se pudieron buscar las credenciales de acceso.', {
+      cause: error,
+    });
+  }
+}
+
+export async function getFirstAppCredential(): Promise<AppCredentialRecord | null> {
+  try {
+    const rows = await db
+      .select()
+      .from(appCredentials)
+      .orderBy(asc(appCredentials.id))
+      .limit(1);
+
+    if (rows.length === 0) return null;
+    return {
+      userUid: rows[0].userUid,
+      username: rows[0].username,
+      salt: rows[0].salt,
+      hash: rows[0].hash,
+    };
+  } catch (error) {
+    console.error('Database query failed in getFirstAppCredential:', error);
+    throw new Error('No se pudieron consultar las credenciales guardadas.', {
       cause: error,
     });
   }

@@ -57,11 +57,12 @@ interface PersistedAppState {
 }
 
 export default function App() {
-  // Authentication state: Step 1 Google ID token + Step 2 App username/password token (strictly in memory)
+  // Authentication state: Step 1 Google ID token (optional) + Step 2 App username/password token (strictly in memory)
   const [authStatus, setAuthStatus] = useState<{
     checkingGoogle: boolean;
     checkingAppAuth: boolean;
     needsSetup: boolean;
+    skippedGoogle: boolean;
     googleUser: { email: string; token: string } | null;
     appToken: string | null;
     username: string | null;
@@ -70,6 +71,7 @@ export default function App() {
     checkingGoogle: true,
     checkingAppAuth: false,
     needsSetup: false,
+    skippedGoogle: false,
     googleUser: null,
     appToken: null,
     username: null,
@@ -103,15 +105,20 @@ export default function App() {
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       if (!user) {
-        setStoreHydrated(false);
-        setAuthStatus({
-          checkingGoogle: false,
-          checkingAppAuth: false,
-          needsSetup: false,
-          googleUser: null,
-          appToken: null,
-          username: null,
-          ownerName: 'Azira Arcia',
+        setAuthStatus((prev) => {
+          if (prev.skippedGoogle) {
+            return { ...prev, checkingGoogle: false, googleUser: null };
+          }
+          return {
+            ...prev,
+            checkingGoogle: false,
+            checkingAppAuth: false,
+            needsSetup: false,
+            googleUser: null,
+            appToken: null,
+            username: null,
+            ownerName: 'Azira Arcia',
+          };
         });
         return;
       }
@@ -123,6 +130,7 @@ export default function App() {
           ...prev,
           checkingGoogle: false,
           checkingAppAuth: true,
+          skippedGoogle: false,
           googleUser: { email, token },
         }));
 
@@ -153,24 +161,26 @@ export default function App() {
     return () => unsubscribe();
   }, []);
 
-  // Load persisted data from server only after both Google Sign-In and username/password succeed
+  // Load persisted data from server once POS credentials are verified (with or without Google)
   useEffect(() => {
-    if (!authStatus.googleUser || !authStatus.appToken) return;
+    if ((!authStatus.googleUser && !authStatus.skippedGoogle) || !authStatus.appToken) return;
     let active = true;
 
     const loadStore = async () => {
       try {
-        const freshToken = auth.currentUser
-          ? await auth.currentUser.getIdToken()
-          : authStatus.googleUser?.token;
-        if (!freshToken || !authStatus.appToken) return;
+        if (!authStatus.appToken) return;
+        const headers: Record<string, string> = {
+          'X-App-Token': authStatus.appToken,
+        };
+        if (authStatus.googleUser) {
+          const freshToken = auth.currentUser
+            ? await auth.currentUser.getIdToken()
+            : authStatus.googleUser.token;
+          if (!freshToken) return;
+          headers.Authorization = `Bearer ${freshToken}`;
+        }
 
-        const res = await fetch('/api/store', {
-          headers: {
-            Authorization: `Bearer ${freshToken}`,
-            'X-App-Token': authStatus.appToken,
-          },
-        });
+        const res = await fetch('/api/store', { headers });
         if (!res.ok) {
           throw new Error('No se pudieron cargar los datos.');
         }
@@ -224,11 +234,11 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [authStatus.googleUser, authStatus.appToken]);
+  }, [authStatus.googleUser, authStatus.skippedGoogle, authStatus.appToken]);
 
   // Persist changes to server whenever store updates after hydration
   useEffect(() => {
-    if (!authStatus.googleUser || !authStatus.appToken || !storeHydrated) return;
+    if ((!authStatus.googleUser && !authStatus.skippedGoogle) || !authStatus.appToken || !storeHydrated) return;
     const payload: PersistedAppState = {
       products,
       customers,
@@ -238,17 +248,21 @@ export default function App() {
     };
     const timer = window.setTimeout(async () => {
       try {
-        const freshToken = auth.currentUser
-          ? await auth.currentUser.getIdToken()
-          : authStatus.googleUser?.token;
-        if (!freshToken || !authStatus.appToken) return;
+        if (!authStatus.appToken) return;
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          'X-App-Token': authStatus.appToken,
+        };
+        if (authStatus.googleUser) {
+          const freshToken = auth.currentUser
+            ? await auth.currentUser.getIdToken()
+            : authStatus.googleUser.token;
+          if (!freshToken) return;
+          headers.Authorization = `Bearer ${freshToken}`;
+        }
         const res = await fetch('/api/store', {
           method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${freshToken}`,
-            'X-App-Token': authStatus.appToken,
-          },
+          headers,
           body: JSON.stringify({ state: payload }),
         });
         if (!res.ok) {
@@ -259,7 +273,7 @@ export default function App() {
       }
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [authStatus.googleUser, authStatus.appToken, storeHydrated, products, customers, invoices, shifts, settings]);
+  }, [authStatus.googleUser, authStatus.skippedGoogle, authStatus.appToken, storeHydrated, products, customers, invoices, shifts, settings]);
 
   const activeShift = useMemo(
     () => shifts.find((s) => s.status === 'abierto') || null,
@@ -689,16 +703,18 @@ export default function App() {
     );
   }
 
-  if (!authStatus.googleUser || !authStatus.appToken) {
+  if ((!authStatus.googleUser && !authStatus.skippedGoogle) || !authStatus.appToken) {
     return (
       <MotionConfig reducedMotion="user">
         <LoginScreen
           googleUser={authStatus.googleUser}
+          skippedGoogle={authStatus.skippedGoogle}
           needsSetup={authStatus.needsSetup}
           checkingAppAuth={authStatus.checkingAppAuth}
           onGoogleSignedIn={async ({ token, email }) => {
             setAuthStatus((prev) => ({
               ...prev,
+              skippedGoogle: false,
               checkingAppAuth: true,
               googleUser: { email, token },
             }));
@@ -723,11 +739,47 @@ export default function App() {
               }));
             }
           }}
-          onSwitchGoogleAccount={() => {
-            setStoreHydrated(false);
-            void signOut(auth);
+          onSkipGoogle={async () => {
             setAuthStatus((prev) => ({
               ...prev,
+              skippedGoogle: true,
+              checkingAppAuth: true,
+              googleUser: null,
+            }));
+            try {
+              const res = await fetch('/api/app-auth/direct-status');
+              const data = (await res.json()) as {
+                needsSetup?: boolean;
+                ownerName?: string;
+              };
+              setAuthStatus((prev) => ({
+                ...prev,
+                checkingAppAuth: false,
+                needsSetup: Boolean(data.needsSetup),
+                ownerName: data.ownerName || 'Azira Arcia',
+              }));
+            } catch {
+              setAuthStatus((prev) => ({
+                ...prev,
+                checkingAppAuth: false,
+              }));
+            }
+          }}
+          onUseGoogle={() => {
+            setAuthStatus((prev) => ({
+              ...prev,
+              skippedGoogle: false,
+              needsSetup: false,
+            }));
+          }}
+          onSwitchGoogleAccount={() => {
+            setStoreHydrated(false);
+            if (auth.currentUser) {
+              void signOut(auth);
+            }
+            setAuthStatus((prev) => ({
+              ...prev,
+              skippedGoogle: false,
               googleUser: null,
               appToken: null,
               username: null,
@@ -780,9 +832,12 @@ export default function App() {
               type="button"
               onClick={() => {
                 setStoreHydrated(false);
-                void signOut(auth);
+                if (auth.currentUser) {
+                  void signOut(auth);
+                }
                 setAuthStatus((prev) => ({
                   ...prev,
+                  skippedGoogle: false,
                   googleUser: null,
                   appToken: null,
                   username: null,
