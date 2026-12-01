@@ -123,10 +123,15 @@ export interface ShiftSalesBreakdown {
   products: ShiftProductBreakdown[];
   totalUnits: number;
   totalProductsAmount: number;
+  byMethod: Record<PaymentMethod, number>;
+  totalSales: number;
+  invoiceCount: number;
+  voidedCount: number;
 }
 
 export function computeShiftSalesBreakdown(
-  shift: Pick<ShiftRecord, 'openedAt' | 'closedAt'>,
+  shift: Pick<ShiftRecord, 'openedAt' | 'closedAt'> &
+    Partial<Pick<ShiftRecord, 'status' | 'byMethod' | 'totalSales' | 'invoiceCount' | 'voidedCount'>>,
   invoices: Invoice[]
 ): ShiftSalesBreakdown {
   const openedMs = new Date(shift.openedAt).getTime();
@@ -138,14 +143,40 @@ export function computeShiftSalesBreakdown(
     postres: { units: 0, total: 0 },
   };
 
+  const byMethod: Record<PaymentMethod, number> = {
+    efectivo: 0,
+    tarjeta: 0,
+    transferencia: 0,
+    mixto: 0,
+  };
+
   const productMap = new Map<string, ShiftProductBreakdown>();
   let totalUnits = 0;
   let totalProductsAmount = 0;
+  let totalSales = 0;
+  let invoiceCount = 0;
+  let voidedCount = 0;
 
   for (const inv of invoices) {
-    if (inv.status !== 'emitida') continue;
     const invMs = new Date(inv.createdAt).getTime();
     if (invMs < openedMs || invMs > closedMs) continue;
+
+    if (inv.status === 'anulada') {
+      voidedCount += 1;
+      continue;
+    }
+    if (inv.status !== 'emitida') continue;
+
+    invoiceCount += 1;
+    const invTotal = Number(inv.total) || 0;
+    totalSales += invTotal;
+    const method: PaymentMethod =
+      inv.paymentMethod === 'tarjeta' ||
+      inv.paymentMethod === 'transferencia' ||
+      inv.paymentMethod === 'mixto'
+        ? inv.paymentMethod
+        : 'efectivo';
+    byMethod[method] += invTotal;
 
     for (const item of inv.items) {
       const cat = normalizeProductCategory(item.category);
@@ -174,6 +205,18 @@ export function computeShiftSalesBreakdown(
     }
   }
 
+  if (shift.status === 'cerrado' && invoiceCount === 0 && (shift.invoiceCount || 0) > 0) {
+    totalSales = Number(shift.totalSales) || 0;
+    invoiceCount = Number(shift.invoiceCount) || 0;
+    voidedCount = Number(shift.voidedCount) || 0;
+    if (shift.byMethod) {
+      byMethod.efectivo = Number(shift.byMethod.efectivo) || 0;
+      byMethod.tarjeta = Number(shift.byMethod.tarjeta) || 0;
+      byMethod.transferencia = Number(shift.byMethod.transferencia) || 0;
+      byMethod.mixto = Number(shift.byMethod.mixto) || 0;
+    }
+  }
+
   const categoryOrder: Record<ProductCategory, number> = {
     candy: 0,
     popsicle: 1,
@@ -198,6 +241,10 @@ export function computeShiftSalesBreakdown(
     products,
     totalUnits,
     totalProductsAmount,
+    byMethod,
+    totalSales,
+    invoiceCount,
+    voidedCount,
   };
 }
 

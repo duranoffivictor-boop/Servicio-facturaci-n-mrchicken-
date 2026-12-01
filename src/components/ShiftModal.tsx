@@ -217,6 +217,53 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({
                 </div>
               </div>
 
+              {/* Payment method totals */}
+              <div className="border border-slate-300 rounded-xl overflow-hidden">
+                <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-900 uppercase tracking-wide">
+                  Total de Ventas por Método de Pago
+                </div>
+                <div className="divide-y divide-slate-200 text-xs">
+                  <div className="px-4 py-2.5 flex items-center justify-between">
+                    <span className="font-bold text-slate-950">Efectivo</span>
+                    <span className="font-mono font-extrabold text-slate-950 tabular-nums">
+                      {formatCurrency(
+                        justClosedBreakdown.byMethod.efectivo || 0,
+                        settings.currencySymbol
+                      )}
+                    </span>
+                  </div>
+                  <div className="px-4 py-2.5 flex items-center justify-between">
+                    <span className="font-bold text-slate-950">Transferencia</span>
+                    <span className="font-mono font-extrabold text-slate-950 tabular-nums">
+                      {formatCurrency(
+                        justClosedBreakdown.byMethod.transferencia || 0,
+                        settings.currencySymbol
+                      )}
+                    </span>
+                  </div>
+                  <div className="px-4 py-2.5 flex items-center justify-between">
+                    <span className="font-bold text-slate-950">Tarjeta</span>
+                    <span className="font-mono font-extrabold text-slate-950 tabular-nums">
+                      {formatCurrency(
+                        justClosedBreakdown.byMethod.tarjeta || 0,
+                        settings.currencySymbol
+                      )}
+                    </span>
+                  </div>
+                  {(justClosedBreakdown.byMethod.mixto || 0) > 0 && (
+                    <div className="px-4 py-2.5 flex items-center justify-between">
+                      <span className="font-bold text-slate-950">Mixto</span>
+                      <span className="font-mono font-extrabold text-slate-950 tabular-nums">
+                        {formatCurrency(
+                          justClosedBreakdown.byMethod.mixto,
+                          settings.currencySymbol
+                        )}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              </div>
+
               {/* Billed Products List with Name */}
               <div className="border border-slate-300 rounded-xl overflow-hidden">
                 <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs font-bold text-slate-900 uppercase tracking-wide">
@@ -462,17 +509,19 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({
                         {formatCurrency(activeShift.openingCash, settings.currencySymbol)}
                       </span>
                     </div>
-                    {(['efectivo', 'tarjeta', 'transferencia', 'mixto'] as const).map((m) => (
-                      <div key={m} className="px-3.5 py-2.5 flex justify-between">
-                        <span className="text-slate-800 font-medium">{PAYMENT_METHOD_LABELS[m]}</span>
-                        <span className="font-mono font-bold text-slate-950 tabular-nums">
-                          {formatCurrency(
-                            liveShiftMetrics.byMethod[m] || 0,
-                            settings.currencySymbol
-                          )}
-                        </span>
-                      </div>
-                    ))}
+                    {(['efectivo', 'transferencia', 'tarjeta', 'mixto'] as const)
+                      .filter((m) => m !== 'mixto' || (liveShiftMetrics.byMethod.mixto || 0) > 0)
+                      .map((m) => (
+                        <div key={m} className="px-3.5 py-2.5 flex justify-between">
+                          <span className="text-slate-800 font-medium">{PAYMENT_METHOD_LABELS[m]}</span>
+                          <span className="font-mono font-bold text-slate-950 tabular-nums">
+                            {formatCurrency(
+                              liveShiftMetrics.byMethod[m] || 0,
+                              settings.currencySymbol
+                            )}
+                          </span>
+                        </div>
+                      ))}
                   </div>
                 </>
               )}

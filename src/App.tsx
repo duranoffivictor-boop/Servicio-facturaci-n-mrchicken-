@@ -41,7 +41,6 @@ import {
   INVENTORY_CATEGORIES,
   normalizeProductCategory,
   padFolio,
-  PAYMENT_METHOD_LABELS,
 } from './utils/formatters';
 import {
   buildEscPosReceipt,
@@ -1484,11 +1483,11 @@ export default function App() {
                 </div>
                 <div className="flex justify-between">
                   <span>Facturas emitidas:</span>
-                  <span>{shift.invoiceCount}</span>
+                  <span>{breakdown.invoiceCount}</span>
                 </div>
                 <div className="flex justify-between">
                   <span>Facturas anuladas:</span>
-                  <span>{shift.voidedCount}</span>
+                  <span>{breakdown.voidedCount}</span>
                 </div>
               </div>
 
@@ -1514,7 +1513,7 @@ export default function App() {
               )}
 
               <div className="space-y-1 text-xs border-b border-dashed border-black pb-2 mb-2">
-                <p className="font-bold">TOTAL VENTAS POR CATEGORÍA:</p>
+                <p className="font-bold">TOTAL POR CATEGORÍA:</p>
                 {breakdown.categories.map((cat) => (
                   <div key={cat.category} className="flex justify-between">
                     <span>
@@ -1528,22 +1527,49 @@ export default function App() {
               </div>
 
               <div className="space-y-1 text-xs border-b border-dashed border-black pb-2 mb-2">
-                <p className="font-bold">MÉTODOS DE PAGO:</p>
-                {(['efectivo', 'tarjeta', 'transferencia', 'mixto'] as const).map((m) => (
-                  <div key={m} className="flex justify-between">
-                    <span>{PAYMENT_METHOD_LABELS[m]}:</span>
-                    <span>
+                <p className="font-bold">VENTAS POR MÉTODO DE PAGO:</p>
+                <div className="flex justify-between">
+                  <span>Efectivo:</span>
+                  <span className="font-bold tabular-nums">
+                    {formatCurrency(
+                      breakdown.byMethod.efectivo || 0,
+                      settings.currencySymbol
+                    )}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Transferencia:</span>
+                  <span className="font-bold tabular-nums">
+                    {formatCurrency(
+                      breakdown.byMethod.transferencia || 0,
+                      settings.currencySymbol
+                    )}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Tarjeta:</span>
+                  <span className="font-bold tabular-nums">
+                    {formatCurrency(
+                      breakdown.byMethod.tarjeta || 0,
+                      settings.currencySymbol
+                    )}
+                  </span>
+                </div>
+                {(breakdown.byMethod.mixto || 0) > 0 && (
+                  <div className="flex justify-between">
+                    <span>Mixto:</span>
+                    <span className="font-bold tabular-nums">
                       {formatCurrency(
-                        shift.byMethod[m] || 0,
+                        breakdown.byMethod.mixto,
                         settings.currencySymbol
                       )}
                     </span>
                   </div>
-                ))}
+                )}
                 <div className="flex justify-between text-sm font-bold pt-1 border-t border-dashed border-black">
                   <span>VENTA TOTAL:</span>
-                  <span>
-                    {formatCurrency(shift.totalSales, settings.currencySymbol)}
+                  <span className="tabular-nums">
+                    {formatCurrency(breakdown.totalSales, settings.currencySymbol)}
                   </span>
                 </div>
               </div>

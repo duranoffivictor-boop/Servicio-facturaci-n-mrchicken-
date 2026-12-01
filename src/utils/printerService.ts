@@ -778,8 +778,8 @@ export function buildEscPosShiftReport(
 
   b.hr(w, '-')
     .line(padLine('Fondo inicial:', formatCurrency(shift.openingCash, settings.currencySymbol), w))
-    .line(padLine('Facturas emitidas:', String(shift.invoiceCount), w))
-    .line(padLine('Facturas anuladas:', String(shift.voidedCount), w));
+    .line(padLine('Facturas emitidas:', String(breakdown.invoiceCount), w))
+    .line(padLine('Facturas anuladas:', String(breakdown.voidedCount), w));
 
   if (breakdown.products.length > 0) {
     b.hr(w, '-')
@@ -800,7 +800,7 @@ export function buildEscPosShiftReport(
 
   b.hr(w, '-')
     .bold(true)
-    .line('TOTAL VENTAS POR CATEGORIA:')
+    .line('TOTAL POR CATEGORIA:')
     .bold(false);
   for (const cat of breakdown.categories) {
     b.line(
@@ -814,16 +814,26 @@ export function buildEscPosShiftReport(
 
   b.hr(w, '-')
     .bold(true)
-    .line('METODOS DE PAGO:')
+    .line('VENTAS POR METODO DE PAGO:')
     .bold(false)
-    .line(padLine('Efectivo:', formatCurrency(shift.byMethod.efectivo || 0, settings.currencySymbol), w))
-    .line(padLine('Tarjeta:', formatCurrency(shift.byMethod.tarjeta || 0, settings.currencySymbol), w))
-    .line(padLine('Transferencia:', formatCurrency(shift.byMethod.transferencia || 0, settings.currencySymbol), w))
-    .line(padLine('Mixto:', formatCurrency(shift.byMethod.mixto || 0, settings.currencySymbol), w))
-    .hr(w, '=')
+    .line(padLine('Efectivo:', formatCurrency(breakdown.byMethod.efectivo || 0, settings.currencySymbol), w))
+    .line(
+      padLine(
+        'Transferencia:',
+        formatCurrency(breakdown.byMethod.transferencia || 0, settings.currencySymbol),
+        w
+      )
+    )
+    .line(padLine('Tarjeta:', formatCurrency(breakdown.byMethod.tarjeta || 0, settings.currencySymbol), w));
+
+  if ((breakdown.byMethod.mixto || 0) > 0) {
+    b.line(padLine('Mixto:', formatCurrency(breakdown.byMethod.mixto, settings.currencySymbol), w));
+  }
+
+  b.hr(w, '=')
     .bold(true)
     .size('tall')
-    .line(padLine('VENTA TOTAL:', formatCurrency(shift.totalSales, settings.currencySymbol), w))
+    .line(padLine('VENTA TOTAL:', formatCurrency(breakdown.totalSales, settings.currencySymbol), w))
     .size('normal')
     .bold(false);
 
@@ -871,8 +881,8 @@ export function formatPlainTextShiftReport(
     shift.closedAt ? `Cierre:   ${formatDateTime(shift.closedAt)}` : '',
     '-'.repeat(w),
     padLine('Fondo inicial:', formatCurrency(shift.openingCash, settings.currencySymbol), w),
-    padLine('Facturas emitidas:', String(shift.invoiceCount), w),
-    padLine('Facturas anuladas:', String(shift.voidedCount), w),
+    padLine('Facturas emitidas:', String(breakdown.invoiceCount), w),
+    padLine('Facturas anuladas:', String(breakdown.voidedCount), w),
   ];
 
   if (breakdown.products.length > 0) {
@@ -891,7 +901,7 @@ export function formatPlainTextShiftReport(
   }
 
   lines.push('-'.repeat(w));
-  lines.push('TOTAL VENTAS POR CATEGORIA:');
+  lines.push('TOTAL POR CATEGORIA:');
   for (const cat of breakdown.categories) {
     lines.push(
       padLine(
@@ -904,13 +914,19 @@ export function formatPlainTextShiftReport(
 
   lines.push(
     '-'.repeat(w),
-    'METODOS DE PAGO:',
-    padLine('Efectivo:', formatCurrency(shift.byMethod.efectivo || 0, settings.currencySymbol), w),
-    padLine('Tarjeta:', formatCurrency(shift.byMethod.tarjeta || 0, settings.currencySymbol), w),
-    padLine('Transferencia:', formatCurrency(shift.byMethod.transferencia || 0, settings.currencySymbol), w),
-    padLine('Mixto:', formatCurrency(shift.byMethod.mixto || 0, settings.currencySymbol), w),
+    'VENTAS POR METODO DE PAGO:',
+    padLine('Efectivo:', formatCurrency(breakdown.byMethod.efectivo || 0, settings.currencySymbol), w),
+    padLine(
+      'Transferencia:',
+      formatCurrency(breakdown.byMethod.transferencia || 0, settings.currencySymbol),
+      w
+    ),
+    padLine('Tarjeta:', formatCurrency(breakdown.byMethod.tarjeta || 0, settings.currencySymbol), w),
+    ...(breakdown.byMethod.mixto > 0
+      ? [padLine('Mixto:', formatCurrency(breakdown.byMethod.mixto, settings.currencySymbol), w)]
+      : []),
     '='.repeat(w),
-    padLine('VENTA TOTAL:', formatCurrency(shift.totalSales, settings.currencySymbol), w)
+    padLine('VENTA TOTAL:', formatCurrency(breakdown.totalSales, settings.currencySymbol), w)
   );
 
   if (shift.status === 'cerrado' && shift.expectedCash !== null && shift.countedCash !== null) {
@@ -1019,7 +1035,7 @@ export function downloadShiftReportHtml(
       </div>
       <div style="text-align:right;font-size:12px;">
         <div><strong>Folio:</strong> ${escapeHtml(shift.folio)}</div>
-        <div><strong>Emitidas:</strong> ${shift.invoiceCount} · <strong>Anuladas:</strong> ${shift.voidedCount}</div>
+        <div><strong>Emitidas:</strong> ${breakdown.invoiceCount} · <strong>Anuladas:</strong> ${breakdown.voidedCount}</div>
       </div>
     </div>
 
@@ -1030,7 +1046,7 @@ export function downloadShiftReportHtml(
       ${shift.closedAt ? `<div><strong>Cierre:</strong> ${escapeHtml(formatDateTime(shift.closedAt))}</div>` : ''}
     </div>
 
-    <h2>Total de Ventas por Categoría</h2>
+    <h2>Total de Ventas por Categoría (Candy, Popsicle y Postres)</h2>
     <table>
       <thead>
         <tr>
@@ -1056,19 +1072,23 @@ export function downloadShiftReportHtml(
       <tbody>${productRows}</tbody>
     </table>
 
-    <h2>Desglose por Método de Pago</h2>
+    <h2>Total de Ventas por Método de Pago</h2>
     <table>
       <tbody>
-        <tr><td>Efectivo</td><td class="num">${escapeHtml(formatCurrency(shift.byMethod.efectivo || 0, settings.currencySymbol))}</td></tr>
-        <tr><td>Tarjeta</td><td class="num">${escapeHtml(formatCurrency(shift.byMethod.tarjeta || 0, settings.currencySymbol))}</td></tr>
-        <tr><td>Transferencia</td><td class="num">${escapeHtml(formatCurrency(shift.byMethod.transferencia || 0, settings.currencySymbol))}</td></tr>
-        <tr><td>Mixto</td><td class="num">${escapeHtml(formatCurrency(shift.byMethod.mixto || 0, settings.currencySymbol))}</td></tr>
+        <tr><td>Efectivo</td><td class="num"><strong>${escapeHtml(formatCurrency(breakdown.byMethod.efectivo || 0, settings.currencySymbol))}</strong></td></tr>
+        <tr><td>Transferencia</td><td class="num"><strong>${escapeHtml(formatCurrency(breakdown.byMethod.transferencia || 0, settings.currencySymbol))}</strong></td></tr>
+        <tr><td>Tarjeta</td><td class="num"><strong>${escapeHtml(formatCurrency(breakdown.byMethod.tarjeta || 0, settings.currencySymbol))}</strong></td></tr>
+        ${
+          (breakdown.byMethod.mixto || 0) > 0
+            ? `<tr><td>Mixto</td><td class="num"><strong>${escapeHtml(formatCurrency(breakdown.byMethod.mixto, settings.currencySymbol))}</strong></td></tr>`
+            : ''
+        }
       </tbody>
     </table>
 
     <div class="total-box">
       <span>VENTA TOTAL DEL CIERRE</span>
-      <span>${escapeHtml(formatCurrency(shift.totalSales, settings.currencySymbol))}</span>
+      <span>${escapeHtml(formatCurrency(breakdown.totalSales, settings.currencySymbol))}</span>
     </div>
 
     ${cashReconHtml}
