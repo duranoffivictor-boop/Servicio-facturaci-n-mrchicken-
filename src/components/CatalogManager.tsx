@@ -1,5 +1,19 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { Check, Edit2, ImagePlus, Plus, Search, Trash2, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Edit2,
+  Eye,
+  EyeOff,
+  ImagePlus,
+  Lock,
+  Plus,
+  RotateCcw,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { BusinessSettings, Product, ProductCategory } from '../types/pos';
 import { CATEGORY_LABELS, formatCurrency } from '../utils/formatters';
 import { compressImageFile } from '../utils/imageUpload';
@@ -10,6 +24,7 @@ interface CatalogManagerProps {
   settings: BusinessSettings;
   onSaveProduct: (product: Product) => void;
   onDeleteProduct: (productId: string) => void;
+  onResetSystem: (password: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
 interface ProductFormState {
@@ -33,6 +48,7 @@ export const CatalogManager: React.FC<CatalogManagerProps> = ({
   settings,
   onSaveProduct,
   onDeleteProduct,
+  onResetSystem,
 }) => {
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<'todos' | ProductCategory>('todos');
@@ -41,6 +57,13 @@ export const CatalogManager: React.FC<CatalogManagerProps> = ({
   const [form, setForm] = useState<ProductFormState>(EMPTY_FORM);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadingImage, setUploadingImage] = useState(false);
+
+  const [isResetModalOpen, setIsResetModalOpen] = useState(false);
+  const [resetPassword, setResetPassword] = useState('');
+  const [showResetPassword, setShowResetPassword] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
+  const [resetSuccessMsg, setResetSuccessMsg] = useState<string | null>(null);
 
   // Quick inline cost/price edit state
   const [inlineEditId, setInlineEditId] = useState<string | null>(null);
@@ -154,9 +177,17 @@ export const CatalogManager: React.FC<CatalogManagerProps> = ({
     } else {
       const skuPrefix =
         form.category === 'candy' ? 'CAN' : form.category === 'postres' ? 'POS' : 'POP';
+      const existingSkus = new Set(products.map((p) => p.sku.toUpperCase()));
+      let nextNum = products.reduce((maxVal, p) => {
+        const match = new RegExp(`^${skuPrefix}-(\\d+)$`, 'i').exec(p.sku.trim());
+        return match ? Math.max(maxVal, Number(match[1]) + 1) : maxVal;
+      }, 101);
+      while (existingSkus.has(`${skuPrefix}-${nextNum}`)) {
+        nextNum += 1;
+      }
       onSaveProduct({
         id: `prod-${Date.now()}`,
-        sku: `${skuPrefix}-${String(products.length + 101)}`,
+        sku: `${skuPrefix}-${nextNum}`,
         name: cleanName,
         category: form.category,
         cost: parsedCost,
@@ -194,6 +225,25 @@ export const CatalogManager: React.FC<CatalogManagerProps> = ({
           Agregar Producto
         </button>
       </div>
+
+      {resetSuccessMsg && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-3 px-4 py-3.5 bg-emerald-50 border border-emerald-300 text-emerald-950 rounded-xl text-sm font-semibold"
+        >
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-700" />
+            <span>{resetSuccessMsg}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setResetSuccessMsg(null)}
+            className="p-1 border border-emerald-300 bg-white rounded-md hover:bg-emerald-100"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Colorful Summary metrics strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-5">
@@ -592,9 +642,152 @@ export const CatalogManager: React.FC<CatalogManagerProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 text-xs font-bold text-white bg-rose-600 border border-rose-800 hover:bg-rose-700 rounded-lg"
+                  disabled={uploadingImage}
+                  className="px-4 py-2 text-xs font-bold text-white bg-rose-600 border border-rose-800 hover:bg-rose-700 disabled:opacity-60 rounded-lg"
                 >
                   {editingProduct ? 'Guardar Cambios' : 'Agregar Producto'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Bottom Section: Factory Reset Button */}
+      <section className="bg-white border border-rose-300 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="space-y-1">
+          <h2 className="font-display text-lg font-extrabold text-slate-950 flex items-center gap-2">
+            <AlertTriangle className="w-5 h-5 text-rose-700" />
+            Reinicio completo del sistema
+          </h2>
+          <p className="text-xs sm:text-sm font-medium text-slate-700">
+            Limpia todos los productos registrados, ventas, turnos, clientes adicionales e inventario para dejar la aplicación desde cero como en su primer uso.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            setResetPassword('');
+            setResetError(null);
+            setShowResetPassword(false);
+            setIsResetModalOpen(true);
+          }}
+          className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-bold text-white bg-rose-600 border border-rose-800 hover:bg-rose-700 rounded-lg transition-colors whitespace-nowrap shrink-0 self-start sm:self-auto"
+        >
+          <RotateCcw className="w-4 h-4" />
+          Reset
+        </button>
+      </section>
+
+      {/* Password Verification Modal for Reset */}
+      {isResetModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/65 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="reset-modal-title"
+        >
+          <div className="bg-white border border-slate-300 rounded-xl w-full max-w-md overflow-hidden shadow-xl">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 bg-rose-50/70">
+              <div className="flex items-center gap-2 text-rose-900">
+                <AlertTriangle className="w-5 h-5 shrink-0" />
+                <h2 id="reset-modal-title" className="font-display text-lg font-extrabold text-slate-950">
+                  Confirmar Reset del Sistema
+                </h2>
+              </div>
+              <button
+                type="button"
+                disabled={resetBusy}
+                onClick={() => setIsResetModalOpen(false)}
+                className="p-1.5 border border-slate-300 bg-white text-slate-700 hover:text-slate-950 rounded-md"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!resetPassword.trim()) {
+                  setResetError('Ingresa la contraseña de autorización.');
+                  return;
+                }
+                setResetBusy(true);
+                setResetError(null);
+                const result = await onResetSystem(resetPassword);
+                setResetBusy(false);
+                if (!result.ok) {
+                  setResetError(result.error || 'Contraseña incorrecta.');
+                  return;
+                }
+                setResetPassword('');
+                setIsResetModalOpen(false);
+                setResetSuccessMsg(
+                  'Sistema reiniciado correctamente. Todos los productos registrados, ventas, turnos e inventario quedaron limpios.'
+                );
+              }}
+              className="p-6 space-y-4 text-sm"
+            >
+              <p className="text-xs sm:text-sm font-medium text-slate-800 leading-relaxed">
+                Esta acción borrará de forma permanente todos los productos registrados, ventas, turnos, clientes adicionales e inventario, dejando el sistema completamente limpio como en su primer uso.
+              </p>
+
+              <label className="block">
+                <span className="text-xs font-bold text-slate-900">
+                  Ingresa la contraseña para confirmar *
+                </span>
+                <div className="relative mt-1.5">
+                  <Lock className="w-4 h-4 text-slate-600 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type={showResetPassword ? 'text' : 'password'}
+                    required
+                    autoFocus
+                    value={resetPassword}
+                    onChange={(e) => setResetPassword(e.target.value)}
+                    placeholder="Contraseña de autorización"
+                    className="w-full pl-9 pr-11 py-2.5 text-sm text-slate-950 bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:bg-white focus:border-rose-600"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowResetPassword((v) => !v)}
+                    aria-label={showResetPassword ? 'Ocultar contraseña' : 'Ver contraseña'}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded border border-slate-300 bg-white text-slate-700 hover:text-slate-950"
+                  >
+                    {showResetPassword ? (
+                      <EyeOff className="w-3.5 h-3.5" />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
+              </label>
+
+              {resetError && (
+                <p
+                  role="alert"
+                  className="text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-300 rounded-lg px-3 py-2"
+                >
+                  {resetError}
+                </p>
+              )}
+
+              <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-200">
+                <button
+                  type="button"
+                  disabled={resetBusy}
+                  onClick={() => setIsResetModalOpen(false)}
+                  className="px-4 py-2 text-xs font-bold text-slate-900 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={resetBusy}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-rose-600 border border-rose-800 hover:bg-rose-700 disabled:opacity-60 rounded-lg"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  {resetBusy ? 'Reiniciando...' : 'Confirmar Reset'}
                 </button>
               </div>
             </form>

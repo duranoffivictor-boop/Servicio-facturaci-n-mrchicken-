@@ -375,3 +375,61 @@ export async function savePosStateForUser(
     });
   }
 }
+
+export async function resetPosStateForUser(
+  userUid: string,
+  cleanState: PersistedPosState
+): Promise<void> {
+  try {
+    await withAutoSchema(() =>
+      db.transaction(async (tx) => {
+        await tx.delete(products).where(eq(products.userUid, userUid));
+        await tx.delete(customers).where(eq(customers.userUid, userUid));
+        await tx.delete(invoices).where(eq(invoices.userUid, userUid));
+        await tx.delete(shifts).where(eq(shifts.userUid, userUid));
+        await tx.delete(categoryInventory).where(eq(categoryInventory.userUid, userUid));
+        await tx.delete(businessSettings).where(eq(businessSettings.userUid, userUid));
+
+        if (cleanState.settings && typeof cleanState.settings === 'object') {
+          await tx.insert(businessSettings).values({
+            userUid,
+            settingsJson: cleanState.settings,
+            updatedAt: new Date(),
+          });
+        }
+
+        if (Array.isArray(cleanState.customers) && cleanState.customers.length > 0) {
+          await tx.insert(customers).values(
+            cleanState.customers.map((c, idx) => ({
+              userUid,
+              externalId: String(c.id),
+              name: String(c.name || ''),
+              taxId: String(c.taxId || ''),
+              phone: String(c.phone || ''),
+              email: String(c.email || ''),
+              address: String(c.address || ''),
+              sortOrder: idx,
+            }))
+          );
+        }
+
+        const now = new Date();
+        for (const cat of ALL_INVENTORY_CATEGORIES) {
+          await tx.insert(categoryInventory).values({
+            userUid,
+            category: cat,
+            initialStock: 0,
+            soldUnits: 0,
+            currentStock: 0,
+            updatedAt: now,
+          });
+        }
+      })
+    );
+  } catch (error) {
+    console.error('Database reset failed in resetPosStateForUser:', error);
+    throw new Error('No se pudo reiniciar la base de datos del sistema.', {
+      cause: error,
+    });
+  }
+}

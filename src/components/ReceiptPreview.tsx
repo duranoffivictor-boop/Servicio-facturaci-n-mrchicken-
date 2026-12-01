@@ -105,8 +105,8 @@ export const ReceiptPreview: React.FC<ReceiptPreviewProps> = ({
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
-            {invoice.items.map((item) => (
-              <tr key={`${item.productId}-${item.sku}`}>
+            {invoice.items.map((item, idx) => (
+              <tr key={`${item.productId}-${item.sku}-${idx}`}>
                 <td className="py-2 font-mono tabular-nums">{item.quantity}</td>
                 <td className="py-2 font-mono text-slate-500">{item.sku}</td>
                 <td className="py-2 font-medium text-slate-900">
@@ -216,8 +216,8 @@ export const ReceiptPreview: React.FC<ReceiptPreviewProps> = ({
       </div>
 
       <div className="space-y-1.5 border-b border-dashed border-slate-400 pb-2 mb-2 text-[11px]">
-        {invoice.items.map((item) => (
-          <div key={`${item.productId}-${item.sku}`}>
+        {invoice.items.map((item, idx) => (
+          <div key={`${item.productId}-${item.sku}-${idx}`}>
             <div className="flex justify-between gap-2">
               <span className="font-semibold leading-tight">
                 {item.quantity}x {item.name}

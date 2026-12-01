@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { ProductCategory } from '../types/pos';
 
 interface ProductVisualProps {
@@ -22,6 +22,10 @@ export const ProductVisual: React.FC<ProductVisualProps> = ({
 }) => {
   const [imgFailed, setImgFailed] = useState(false);
   const palette = CATEGORY_PALETTE[category] || CATEGORY_PALETTE.popsicle;
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [imageUrl]);
 
   if (imageUrl && !imgFailed) {
     return (

@@ -1,4 +1,4 @@
-import { Invoice, PaymentMethod, ProductCategory } from '../types/pos';
+import { Invoice, PaymentMethod, ProductCategory, ShiftRecord } from '../types/pos';
 
 export function formatCurrency(amount: number, symbol = 'C$'): string {
   const safe = Number.isFinite(amount) ? amount : 0;
@@ -101,6 +101,104 @@ export function isSameDay(isoA: string, dateB: Date): boolean {
     d.getMonth() === dateB.getMonth() &&
     d.getDate() === dateB.getDate()
   );
+}
+
+export interface ShiftCategoryBreakdown {
+  category: ProductCategory;
+  label: string;
+  units: number;
+  total: number;
+}
+
+export interface ShiftProductBreakdown {
+  key: string;
+  name: string;
+  category: ProductCategory;
+  quantity: number;
+  total: number;
+}
+
+export interface ShiftSalesBreakdown {
+  categories: ShiftCategoryBreakdown[];
+  products: ShiftProductBreakdown[];
+  totalUnits: number;
+  totalProductsAmount: number;
+}
+
+export function computeShiftSalesBreakdown(
+  shift: Pick<ShiftRecord, 'openedAt' | 'closedAt'>,
+  invoices: Invoice[]
+): ShiftSalesBreakdown {
+  const openedMs = new Date(shift.openedAt).getTime();
+  const closedMs = shift.closedAt ? new Date(shift.closedAt).getTime() : Number.MAX_SAFE_INTEGER;
+
+  const categoryTotals: Record<ProductCategory, { units: number; total: number }> = {
+    candy: { units: 0, total: 0 },
+    popsicle: { units: 0, total: 0 },
+    postres: { units: 0, total: 0 },
+  };
+
+  const productMap = new Map<string, ShiftProductBreakdown>();
+  let totalUnits = 0;
+  let totalProductsAmount = 0;
+
+  for (const inv of invoices) {
+    if (inv.status !== 'emitida') continue;
+    const invMs = new Date(inv.createdAt).getTime();
+    if (invMs < openedMs || invMs > closedMs) continue;
+
+    for (const item of inv.items) {
+      const cat = normalizeProductCategory(item.category);
+      const qty = Math.max(0, Number(item.quantity) || 0);
+      const lineTotal = Number(item.lineTotal) || 0;
+
+      categoryTotals[cat].units += qty;
+      categoryTotals[cat].total += lineTotal;
+      totalUnits += qty;
+      totalProductsAmount += lineTotal;
+
+      const key = `${cat}::${item.name.trim().toLowerCase()}`;
+      const existing = productMap.get(key);
+      if (existing) {
+        existing.quantity += qty;
+        existing.total += lineTotal;
+      } else {
+        productMap.set(key, {
+          key,
+          name: item.name,
+          category: cat,
+          quantity: qty,
+          total: lineTotal,
+        });
+      }
+    }
+  }
+
+  const categoryOrder: Record<ProductCategory, number> = {
+    candy: 0,
+    popsicle: 1,
+    postres: 2,
+  };
+
+  const products = Array.from(productMap.values()).sort((a, b) => {
+    const catDiff = categoryOrder[a.category] - categoryOrder[b.category];
+    if (catDiff !== 0) return catDiff;
+    return b.quantity - a.quantity || a.name.localeCompare(b.name, 'es');
+  });
+
+  const categories: ShiftCategoryBreakdown[] = INVENTORY_CATEGORIES.map((cat) => ({
+    category: cat,
+    label: CATEGORY_LABELS[cat],
+    units: categoryTotals[cat].units,
+    total: categoryTotals[cat].total,
+  }));
+
+  return {
+    categories,
+    products,
+    totalUnits,
+    totalProductsAmount,
+  };
 }
 
 export function exportInvoicesToCsv(invoices: Invoice[], currencySymbol: string): void {

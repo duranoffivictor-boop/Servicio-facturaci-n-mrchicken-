@@ -1,7 +1,13 @@
-import React, { useMemo, useState } from 'react';
-import { Clock, Printer, UserCheck, X } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { CheckCircle2, Clock, Download, Printer, UserCheck, X } from 'lucide-react';
 import { BusinessSettings, Invoice, PaymentMethod, ShiftRecord } from '../types/pos';
-import { formatCurrency, formatDateTime, PAYMENT_METHOD_LABELS } from '../utils/formatters';
+import {
+  CATEGORY_LABELS,
+  computeShiftSalesBreakdown,
+  formatCurrency,
+  formatDateTime,
+  PAYMENT_METHOD_LABELS,
+} from '../utils/formatters';
 
 interface ShiftModalProps {
   isOpen: boolean;
@@ -20,8 +26,9 @@ interface ShiftModalProps {
     countedCash: number;
     notes: string;
     printReport: boolean;
-  }) => void;
+  }) => ShiftRecord | null;
   onReprintShift: (shift: ShiftRecord) => void;
+  onDownloadShift: (shift: ShiftRecord) => void;
 }
 
 export const ShiftModal: React.FC<ShiftModalProps> = ({
@@ -34,12 +41,20 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({
   onOpenShift,
   onCloseShift,
   onReprintShift,
+  onDownloadShift,
 }) => {
   const [ownerName, setOwnerName] = useState('Azira Arcia');
   const [openingCashInput, setOpeningCashInput] = useState('500');
   const [countedCashInput, setCountedCashInput] = useState('');
   const [notes, setNotes] = useState('');
   const [printOnAction, setPrintOnAction] = useState(true);
+  const [justClosedShift, setJustClosedShift] = useState<ShiftRecord | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setJustClosedShift(null);
+    }
+  }, [isOpen]);
 
   const liveShiftMetrics = useMemo(() => {
     if (!activeShift) return null;
@@ -66,6 +81,8 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({
     }
 
     const expectedCash = activeShift.openingCash + byMethod.efectivo;
+    const breakdown = computeShiftSalesBreakdown(activeShift, invoices);
+
     return {
       invoiceCount: valid.length,
       voidedCount: voided.length,
@@ -73,8 +90,14 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({
       totalSales,
       taxTotal,
       expectedCash,
+      breakdown,
     };
   }, [activeShift, invoices]);
+
+  const justClosedBreakdown = useMemo(() => {
+    if (!justClosedShift) return null;
+    return computeShiftSalesBreakdown(justClosedShift, invoices);
+  }, [justClosedShift, invoices]);
 
   if (!isOpen) return null;
 
@@ -84,8 +107,14 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({
       : Math.max(0, Number(countedCashInput) || 0);
   const difference = liveShiftMetrics ? countedCash - liveShiftMetrics.expectedCash : 0;
 
+  const handleCloseModal = () => {
+    setJustClosedShift(null);
+    onClose();
+  };
+
   const handleOpenSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    setJustClosedShift(null);
     onOpenShift({
       ownerName: ownerName.trim() || 'Azira Arcia',
       openingCash: Math.max(0, Number(openingCashInput) || 0),
@@ -98,14 +127,18 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({
 
   const handleCloseSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    onCloseShift({
+    const closed = onCloseShift({
       countedCash,
       notes: notes.trim(),
-      printReport: printOnAction,
+      printReport: false,
     });
     setCountedCashInput('');
     setNotes('');
-    onClose();
+    if (closed) {
+      setJustClosedShift(closed);
+    } else {
+      onClose();
+    }
   };
 
   return (
@@ -115,28 +148,140 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({
       aria-modal="true"
       aria-labelledby="shift-modal-title"
     >
-      <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-lg max-h-[92vh] flex flex-col overflow-hidden shadow-xl">
+      <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-xl max-h-[92vh] flex flex-col overflow-hidden shadow-xl">
         <div className="flex items-center justify-between px-6 py-5 border-b border-slate-200 bg-gradient-to-r from-rose-50/70 via-white to-emerald-50/60">
           <div>
             <h2 id="shift-modal-title" className="font-display text-xl font-extrabold text-slate-950">
-              {activeShift ? 'Cierre de Turno y Reporte' : 'Apertura de Turno'}
+              {justClosedShift
+                ? 'Cierre de Ventas Guardado'
+                : activeShift
+                ? 'Cierre de Turno y Reporte'
+                : 'Apertura de Turno'}
             </h2>
             <p className="text-xs font-medium text-slate-800 mt-1 flex items-center gap-1.5">
               <UserCheck className="w-3.5 h-3.5 text-rose-700" />
-              <span>Dueña / Responsable: {activeShift?.ownerName || 'Azira Arcia'}</span>
+              <span>
+                Dueña / Responsable:{' '}
+                {justClosedShift?.ownerName || activeShift?.ownerName || 'Azira Arcia'}
+              </span>
             </p>
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleCloseModal}
             className="p-1.5 border border-slate-300 bg-white text-slate-700 hover:text-slate-950 hover:border-slate-400 rounded-md"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
-        <div className="p-6 overflow-y-auto space-y-6 text-sm">
-          {!activeShift ? (
+        <div className="p-6 overflow-y-auto space-y-5 text-sm">
+          {justClosedShift && justClosedBreakdown ? (
+            <div className="space-y-5">
+              <div className="p-4 bg-emerald-50 border border-emerald-300 rounded-xl flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 text-emerald-900">
+                  <CheckCircle2 className="w-5 h-5 shrink-0" />
+                  <div>
+                    <p className="font-bold text-sm text-slate-950">
+                      Cierre {justClosedShift.folio} registrado
+                    </p>
+                    <p className="text-xs font-medium text-emerald-900 tabular-nums">
+                      {justClosedShift.closedAt ? formatDateTime(justClosedShift.closedAt) : ''}
+                    </p>
+                  </div>
+                </div>
+                <span className="font-mono text-lg font-extrabold text-slate-950 tabular-nums">
+                  {formatCurrency(justClosedShift.totalSales, settings.currencySymbol)}
+                </span>
+              </div>
+
+              {/* Category-separated totals */}
+              <div className="border border-slate-300 rounded-xl overflow-hidden">
+                <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-900 uppercase tracking-wide">
+                  Total de Ventas por Categoría
+                </div>
+                <div className="divide-y divide-slate-200 text-xs">
+                  {justClosedBreakdown.categories.map((cat) => (
+                    <div key={cat.category} className="px-4 py-2.5 flex items-center justify-between">
+                      <span className="font-bold text-slate-950">
+                        {cat.label}{' '}
+                        <span className="font-medium text-slate-600 tabular-nums">
+                          ({cat.units} u.)
+                        </span>
+                      </span>
+                      <span className="font-mono font-extrabold text-slate-950 tabular-nums">
+                        {formatCurrency(cat.total, settings.currencySymbol)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              {/* Billed Products List with Name */}
+              <div className="border border-slate-300 rounded-xl overflow-hidden">
+                <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-xs font-bold text-slate-900 uppercase tracking-wide">
+                  <span>Productos Facturados</span>
+                  <span className="tabular-nums">{justClosedBreakdown.totalUnits} pzas</span>
+                </div>
+                {justClosedBreakdown.products.length === 0 ? (
+                  <p className="p-4 text-xs text-slate-600 text-center">
+                    No se facturaron productos en este turno.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-slate-200 max-h-44 overflow-y-auto text-xs">
+                    {justClosedBreakdown.products.map((prod, idx) => (
+                      <div
+                        key={prod.key}
+                        className="px-4 py-2 flex items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-bold text-slate-950 truncate">
+                            {idx + 1}. {prod.name}
+                          </p>
+                          <p className="text-[11px] font-medium text-slate-600">
+                            {CATEGORY_LABELS[prod.category]} · {prod.quantity} u.
+                          </p>
+                        </div>
+                        <span className="font-mono font-bold text-slate-950 tabular-nums shrink-0">
+                          {formatCurrency(prod.total, settings.currencySymbol)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Print AND Download Actions */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
+                <button
+                  type="button"
+                  onClick={() => onReprintShift(justClosedShift)}
+                  className="inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-bold text-white bg-rose-600 border border-rose-800 hover:bg-rose-700 rounded-xl transition-colors"
+                >
+                  <Printer className="w-4 h-4" />
+                  Imprimir Cierre
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDownloadShift(justClosedShift)}
+                  className="inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-bold text-slate-950 bg-slate-100 border border-slate-400 hover:bg-slate-200 rounded-xl transition-colors"
+                >
+                  <Download className="w-4 h-4" />
+                  Descargar Cierre
+                </button>
+              </div>
+
+              <div className="flex justify-end pt-2 border-t border-slate-200">
+                <button
+                  type="button"
+                  onClick={handleCloseModal}
+                  className="px-4 py-2 text-xs font-bold text-slate-900 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg"
+                >
+                  Listo
+                </button>
+              </div>
+            </div>
+          ) : !activeShift ? (
             <form onSubmit={handleOpenSubmit} className="space-y-5">
               <label className="block">
                 <span className="text-xs font-bold text-slate-900">
@@ -194,7 +339,7 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({
               <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-200">
                 <button
                   type="button"
-                  onClick={onClose}
+                  onClick={handleCloseModal}
                   className="px-4 py-2 text-xs font-bold text-slate-900 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg"
                 >
                   Cancelar
@@ -217,14 +362,24 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({
                     Abierto: {formatDateTime(activeShift.openedAt)}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => onReprintShift(activeShift)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold text-slate-900 bg-white border border-slate-300 hover:bg-slate-100 rounded-md"
-                >
-                  <Printer className="w-3.5 h-3.5" />
-                  Imprimir Apertura
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onDownloadShift(activeShift)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold text-slate-900 bg-white border border-slate-300 hover:bg-slate-100 rounded-md"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Descargar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onReprintShift(activeShift)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold text-slate-900 bg-white border border-slate-300 hover:bg-slate-100 rounded-md"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    Imprimir
+                  </button>
+                </div>
               </div>
 
               {liveShiftMetrics && (
@@ -247,6 +402,58 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({
                       </p>
                     </div>
                   </div>
+
+                  {/* Sales separated by Category */}
+                  <div className="border border-slate-300 rounded-xl overflow-hidden text-xs">
+                    <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200 font-bold text-slate-900 uppercase tracking-wide">
+                      Total de Ventas por Categoría
+                    </div>
+                    <div className="divide-y divide-slate-200">
+                      {liveShiftMetrics.breakdown.categories.map((cat) => (
+                        <div key={cat.category} className="px-3.5 py-2 flex justify-between">
+                          <span className="font-bold text-slate-900">
+                            {cat.label}{' '}
+                            <span className="font-medium text-slate-600 tabular-nums">
+                              ({cat.units} u.)
+                            </span>
+                          </span>
+                          <span className="font-mono font-extrabold text-slate-950 tabular-nums">
+                            {formatCurrency(cat.total, settings.currencySymbol)}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Billed products preview */}
+                  {liveShiftMetrics.breakdown.products.length > 0 && (
+                    <div className="border border-slate-300 rounded-xl overflow-hidden text-xs">
+                      <div className="px-3.5 py-2 bg-slate-50 border-b border-slate-200 flex justify-between font-bold text-slate-900 uppercase tracking-wide">
+                        <span>Productos Facturados</span>
+                        <span className="tabular-nums">
+                          {liveShiftMetrics.breakdown.totalUnits} pzas
+                        </span>
+                      </div>
+                      <div className="divide-y divide-slate-200 max-h-36 overflow-y-auto">
+                        {liveShiftMetrics.breakdown.products.map((prod, idx) => (
+                          <div
+                            key={prod.key}
+                            className="px-3.5 py-2 flex items-center justify-between gap-2"
+                          >
+                            <span className="truncate font-semibold text-slate-950">
+                              {idx + 1}. {prod.quantity}x {prod.name}{' '}
+                              <span className="text-slate-600 font-normal">
+                                ({CATEGORY_LABELS[prod.category]})
+                              </span>
+                            </span>
+                            <span className="font-mono font-bold text-slate-950 tabular-nums shrink-0">
+                              {formatCurrency(prod.total, settings.currencySymbol)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                   <div className="divide-y divide-slate-200 border border-slate-200 rounded-lg text-xs">
                     <div className="px-3.5 py-2.5 flex justify-between">
@@ -318,22 +525,10 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({
                 />
               </label>
 
-              <label className="flex items-center justify-between p-3.5 bg-slate-50 border border-slate-300 rounded-lg cursor-pointer text-xs">
-                <span className="font-semibold text-slate-950">
-                  Guardar e imprimir reporte de cierre con fecha, hora y firma
-                </span>
-                <input
-                  type="checkbox"
-                  checked={printOnAction}
-                  onChange={(e) => setPrintOnAction(e.target.checked)}
-                  className="w-4 h-4 accent-rose-600 rounded"
-                />
-              </label>
-
               <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-200">
                 <button
                   type="button"
-                  onClick={onClose}
+                  onClick={handleCloseModal}
                   className="px-4 py-2 text-xs font-bold text-slate-900 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg"
                 >
                   Seguir operando
@@ -342,15 +537,14 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({
                   type="submit"
                   className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-bold text-white bg-rose-600 border border-rose-800 hover:bg-rose-700 rounded-lg"
                 >
-                  <Printer className="w-3.5 h-3.5" />
                   Cerrar Turno y Guardar
                 </button>
               </div>
             </form>
           )}
 
-          {/* Recent closed shifts quick list */}
-          {shifts.filter((s) => s.status === 'cerrado').length > 0 && (
+          {/* Recent closed shifts quick list with BOTH Print and Download buttons */}
+          {!justClosedShift && shifts.filter((s) => s.status === 'cerrado').length > 0 && (
             <div className="pt-4 border-t border-slate-200 space-y-2.5">
               <p className="text-xs font-bold text-slate-900">Últimos cierres guardados</p>
               <div className="space-y-2 max-h-36 overflow-y-auto">
@@ -371,14 +565,26 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({
                           {formatCurrency(s.totalSales, settings.currencySymbol)}
                         </p>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => onReprintShift(s)}
-                        className="p-1.5 border border-slate-300 bg-white text-slate-800 hover:text-rose-700 hover:border-rose-400 hover:bg-rose-50 rounded-md shrink-0"
-                        title="Imprimir cierre"
-                      >
-                        <Printer className="w-3.5 h-3.5" />
-                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => onDownloadShift(s)}
+                          className="p-1.5 border border-slate-300 bg-white text-slate-800 hover:text-slate-950 hover:bg-slate-100 rounded-md"
+                          title="Descargar cierre"
+                          aria-label={`Descargar cierre ${s.folio}`}
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onReprintShift(s)}
+                          className="p-1.5 border border-slate-300 bg-white text-slate-800 hover:text-rose-700 hover:border-rose-400 hover:bg-rose-50 rounded-md"
+                          title="Imprimir cierre"
+                          aria-label={`Imprimir cierre ${s.folio}`}
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
                   ))}
               </div>

@@ -874,7 +874,13 @@ function decodePrintJobPayload(body) {
 }
 
 const server = http.createServer(async (req, res) => {
-  const reqUrl = new URL(req.url || '/', `http://${CONFIG.host}:${CONFIG.port}`);
+  let reqUrl;
+  try {
+    reqUrl = new URL(req.url || '/', `http://${CONFIG.host}:${CONFIG.port}`);
+  } catch {
+    sendJson(req, res, 400, { ok: false, error: 'URL de petición inválida.' });
+    return;
+  }
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204, buildCorsHeaders(req));

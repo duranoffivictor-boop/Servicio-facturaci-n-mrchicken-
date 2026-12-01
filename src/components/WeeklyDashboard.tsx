@@ -9,7 +9,7 @@ import {
 } from 'lucide-react';
 import { BusinessSettings, Invoice, Product, ShiftRecord } from '../types/pos';
 import { formatCurrency, formatDateTime, formatShortDate } from '../utils/formatters';
-import { formatPlainTextShiftReport } from '../utils/printerService';
+import { downloadShiftReportHtml } from '../utils/printerService';
 
 interface WeeklyDashboardProps {
   invoices: Invoice[];
@@ -329,17 +329,8 @@ export const WeeklyDashboard: React.FC<WeeklyDashboardProps> = ({
     URL.revokeObjectURL(url);
   };
 
-  const handleDownloadShiftTxt = (shift: ShiftRecord) => {
-    const content = formatPlainTextShiftReport(shift, settings);
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${shift.folio}_${shift.ownerName.replace(/\s+/g, '_')}.txt`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+  const handleDownloadShiftReport = (shift: ShiftRecord) => {
+    downloadShiftReportHtml(shift, settings, invoices);
   };
 
   return (
@@ -433,7 +424,7 @@ export const WeeklyDashboard: React.FC<WeeklyDashboardProps> = ({
             {weeklyStats.totalUnits}
           </p>
           <p className="text-[11px] font-semibold text-sky-900 mt-1 tabular-nums">
-            {products.length} productos activos en catálogo
+            {products.filter((p) => p.active).length} productos activos en catálogo
           </p>
         </div>
       </div>
@@ -643,15 +634,17 @@ export const WeeklyDashboard: React.FC<WeeklyDashboardProps> = ({
                         <button
                           type="button"
                           onClick={() => onReprintShift(s)}
-                          title="Imprimir reporte de turno"
+                          title="Imprimir cierre de ventas"
+                          aria-label={`Imprimir cierre ${s.folio}`}
                           className="p-1.5 bg-white border border-slate-300 text-slate-800 hover:text-rose-800 hover:border-rose-400 hover:bg-rose-50 rounded-md"
                         >
                           <Printer className="w-4 h-4" />
                         </button>
                         <button
                           type="button"
-                          onClick={() => handleDownloadShiftTxt(s)}
-                          title="Descargar TXT"
+                          onClick={() => handleDownloadShiftReport(s)}
+                          title="Descargar cierre de ventas"
+                          aria-label={`Descargar cierre ${s.folio}`}
                           className="p-1.5 bg-white border border-slate-300 text-slate-800 hover:text-slate-950 hover:bg-slate-100 rounded-md"
                         >
                           <Download className="w-4 h-4" />

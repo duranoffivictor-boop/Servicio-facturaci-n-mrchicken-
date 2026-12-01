@@ -1,4 +1,4 @@
-import { BusinessSettings, CategoryInventoryRecord, Customer, Product } from '../types/pos';
+import type { BusinessSettings, CategoryInventoryRecord, Customer, Product } from '../types/pos.ts';
 
 export function createDefaultInventory(): CategoryInventoryRecord[] {
   const now = new Date().toISOString();

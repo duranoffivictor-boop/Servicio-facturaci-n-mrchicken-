@@ -11,9 +11,15 @@ import {
 } from './src/db/credentials.ts';
 import {
   getPosStateForUser,
+  resetPosStateForUser,
   savePosStateForUser,
   type PersistedPosState,
 } from './src/db/posStore.ts';
+import {
+  createDefaultInventory,
+  DEFAULT_CUSTOMERS,
+  DEFAULT_SETTINGS,
+} from './src/data/initialData.ts';
 import {
   findUserUidByRelayKey,
   getOrCreateRelayKey,
@@ -81,6 +87,7 @@ interface LoginAttemptState {
 }
 
 const loginAttempts = new Map<string, LoginAttemptState>();
+const resetAttempts = new Map<string, LoginAttemptState>();
 
 function ensureSafeLegacyPath(targetPath: string): string {
   const resolved = path.resolve(targetPath);
@@ -102,11 +109,39 @@ function readLegacyDbStateOnce(): Partial<PersistedPosState> | null {
   }
 }
 
+function recordFailedAttempt(
+  map: Map<string, LoginAttemptState>,
+  key: string,
+  now: number
+): void {
+  if (map.size > 1000) {
+    for (const [entryKey, state] of map.entries()) {
+      if (state.lockedUntil <= now) {
+        map.delete(entryKey);
+      }
+    }
+    if (map.size > 1000) {
+      map.clear();
+    }
+  }
+  const currentFailures = (map.get(key)?.failures || 0) + 1;
+  const lockedUntil = currentFailures >= 5 ? now + 2 * 60 * 1000 : 0;
+  map.set(key, {
+    failures: currentFailures >= 5 ? 0 : currentFailures,
+    lockedUntil,
+  });
+}
+
 function verifyPassword(password: string, salt: string, expectedHashHex: string): boolean {
-  const derived = crypto.scryptSync(password, salt, 64);
-  const expected = Buffer.from(expectedHashHex, 'hex');
-  if (derived.length !== expected.length) return false;
-  return crypto.timingSafeEqual(derived, expected);
+  try {
+    if (!salt || !expectedHashHex) return false;
+    const derived = crypto.scryptSync(password, salt, 64);
+    const expected = Buffer.from(expectedHashHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
 }
 
 function constantTimeStringEqual(a: string, b: string): boolean {
@@ -409,12 +444,7 @@ async function startServer() {
       const valid = userMatch && passMatch;
 
       if (!valid) {
-        const currentFailures = (attempt?.failures || 0) + 1;
-        const lockedUntil = currentFailures >= 5 ? now + 2 * 60 * 1000 : 0;
-        loginAttempts.set(attemptKey, {
-          failures: currentFailures >= 5 ? 0 : currentFailures,
-          lockedUntil,
-        });
+        recordFailedAttempt(loginAttempts, attemptKey, now);
         res.status(401).json({ error: 'Usuario o contraseña incorrectos.' });
         return;
       }
@@ -506,12 +536,7 @@ async function startServer() {
       const valid = userMatch && passMatch;
 
       if (!valid) {
-        const currentFailures = (attempt?.failures || 0) + 1;
-        const lockedUntil = currentFailures >= 5 ? now + 2 * 60 * 1000 : 0;
-        loginAttempts.set(attemptKey, {
-          failures: currentFailures >= 5 ? 0 : currentFailures,
-          lockedUntil,
-        });
+        recordFailedAttempt(loginAttempts, attemptKey, now);
         res.status(401).json({ error: 'Usuario o contraseña incorrectos.' });
         return;
       }
@@ -606,6 +631,79 @@ async function startServer() {
       console.error('Failed to save POS store:', error);
       res.status(500).json({
         error: 'No se pudieron guardar los cambios en el servidor.',
+      });
+    }
+  });
+
+  app.post('/api/store/reset', requirePosSession, async (req: PosSessionRequest, res: Response) => {
+    const uid = req.posUid;
+    if (!uid) {
+      res.status(401).json({ error: 'Usuario no autenticado' });
+      return;
+    }
+
+    const attemptKey = `reset:${uid}:${req.ip || 'unknown'}`;
+    const now = Date.now();
+    const attempt = resetAttempts.get(attemptKey);
+    if (attempt && attempt.lockedUntil > now) {
+      const waitSecs = Math.ceil((attempt.lockedUntil - now) / 1000);
+      res.status(429).json({
+        error: `Demasiados intentos incorrectos. Espera ${waitSecs} segundos antes de reintentar.`,
+      });
+      return;
+    }
+
+    const body = req.body as { password?: unknown };
+    const password = typeof body?.password === 'string' ? body.password.trim() : '';
+    if (!password) {
+      res.status(400).json({ error: 'Ingresa la contraseña de autorización para reiniciar.' });
+      return;
+    }
+
+    try {
+      const stored = (await getAppCredentialForUser(uid)) || (await getFirstAppCredential());
+      const envResetPass = process.env.RESET_PASSCODE?.trim();
+
+      let valid = false;
+      if (envResetPass && constantTimeStringEqual(password, envResetPass)) {
+        valid = true;
+      } else if (stored) {
+        if (verifyPassword(password, stored.salt, stored.hash)) {
+          valid = true;
+        } else if (password.length > 0) {
+          const toggledFirst =
+            password[0] === password[0].toUpperCase()
+              ? password[0].toLowerCase() + password.slice(1)
+              : password[0].toUpperCase() + password.slice(1);
+          if (verifyPassword(toggledFirst, stored.salt, stored.hash)) {
+            valid = true;
+          }
+        }
+      }
+
+      if (!valid) {
+        recordFailedAttempt(resetAttempts, attemptKey, now);
+        res.status(401).json({ error: 'Contraseña incorrecta. No se realizaron cambios.' });
+        return;
+      }
+
+      resetAttempts.delete(attemptKey);
+
+      const cleanState: PersistedPosState = {
+        products: [],
+        customers: [DEFAULT_CUSTOMERS[0]],
+        invoices: [],
+        shifts: [],
+        settings: { ...DEFAULT_SETTINGS },
+        inventory: createDefaultInventory(),
+      };
+
+      await resetPosStateForUser(uid, cleanState);
+      res.json({ ok: true, state: cleanState });
+    } catch (error) {
+      console.error('Failed to reset POS store:', error);
+      res.status(500).json({
+        error: 'No se pudo completar el reinicio del sistema en la base de datos.',
       });
     }
   });

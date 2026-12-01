@@ -1,5 +1,7 @@
 import { BusinessSettings, Invoice, ShiftRecord } from '../types/pos';
 import {
+  CATEGORY_LABELS,
+  computeShiftSalesBreakdown,
   formatCurrency,
   formatDateTime,
   formatInvoiceCategoryTag,
@@ -737,16 +739,30 @@ if __name__ == "__main__":
 `;
 }
 
-export function buildEscPosShiftReport(shift: ShiftRecord, settings: BusinessSettings): Uint8Array {
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export function buildEscPosShiftReport(
+  shift: ShiftRecord,
+  settings: BusinessSettings,
+  invoices: Invoice[] = []
+): Uint8Array {
   const w = getCharsPerLine(settings.paperWidth);
   const b = new EscPosBuilder().init();
+  const breakdown = computeShiftSalesBreakdown(shift, invoices);
 
   b.align('center')
     .bold(true)
     .size('tall')
     .line(settings.businessName)
     .size('normal')
-    .line(shift.status === 'abierto' ? 'REPORTE DE APERTURA DE TURNO' : 'REPORTE DE CIERRE DE TURNO')
+    .line(shift.status === 'abierto' ? 'REPORTE DE APERTURA DE TURNO' : 'REPORTE DE CIERRE DE VENTAS')
     .bold(false)
     .line(`Folio: ${shift.folio}`)
     .hr(w, '=')
@@ -763,8 +779,43 @@ export function buildEscPosShiftReport(shift: ShiftRecord, settings: BusinessSet
   b.hr(w, '-')
     .line(padLine('Fondo inicial:', formatCurrency(shift.openingCash, settings.currencySymbol), w))
     .line(padLine('Facturas emitidas:', String(shift.invoiceCount), w))
-    .line(padLine('Facturas anuladas:', String(shift.voidedCount), w))
-    .hr(w, '-')
+    .line(padLine('Facturas anuladas:', String(shift.voidedCount), w));
+
+  if (breakdown.products.length > 0) {
+    b.hr(w, '-')
+      .bold(true)
+      .line('PRODUCTOS FACTURADOS:')
+      .bold(false);
+    for (const prod of breakdown.products) {
+      b.line(
+        padLine(
+          `${prod.quantity}x ${prod.name}`,
+          formatCurrency(prod.total, settings.currencySymbol),
+          w
+        )
+      );
+      b.line(`   [${CATEGORY_LABELS[prod.category]}]`);
+    }
+  }
+
+  b.hr(w, '-')
+    .bold(true)
+    .line('TOTAL VENTAS POR CATEGORIA:')
+    .bold(false);
+  for (const cat of breakdown.categories) {
+    b.line(
+      padLine(
+        `${cat.label} (${cat.units} u.):`,
+        formatCurrency(cat.total, settings.currencySymbol),
+        w
+      )
+    );
+  }
+
+  b.hr(w, '-')
+    .bold(true)
+    .line('METODOS DE PAGO:')
+    .bold(false)
     .line(padLine('Efectivo:', formatCurrency(shift.byMethod.efectivo || 0, settings.currencySymbol), w))
     .line(padLine('Tarjeta:', formatCurrency(shift.byMethod.tarjeta || 0, settings.currencySymbol), w))
     .line(padLine('Transferencia:', formatCurrency(shift.byMethod.transferencia || 0, settings.currencySymbol), w))
@@ -802,11 +853,17 @@ export function buildEscPosShiftReport(shift: ShiftRecord, settings: BusinessSet
   return b.build();
 }
 
-export function formatPlainTextShiftReport(shift: ShiftRecord, settings: BusinessSettings): string {
+export function formatPlainTextShiftReport(
+  shift: ShiftRecord,
+  settings: BusinessSettings,
+  invoices: Invoice[] = []
+): string {
   const w = getCharsPerLine(settings.paperWidth);
+  const breakdown = computeShiftSalesBreakdown(shift, invoices);
+
   const lines: string[] = [
     settings.businessName.toUpperCase(),
-    shift.status === 'abierto' ? 'REPORTE DE APERTURA DE TURNO' : 'REPORTE DE CIERRE DE TURNO',
+    shift.status === 'abierto' ? 'REPORTE DE APERTURA DE TURNO' : 'REPORTE DE CIERRE DE VENTAS',
     `Folio: ${shift.folio}`,
     '='.repeat(w),
     `Duena / Responsable: ${shift.ownerName}`,
@@ -816,14 +873,45 @@ export function formatPlainTextShiftReport(shift: ShiftRecord, settings: Busines
     padLine('Fondo inicial:', formatCurrency(shift.openingCash, settings.currencySymbol), w),
     padLine('Facturas emitidas:', String(shift.invoiceCount), w),
     padLine('Facturas anuladas:', String(shift.voidedCount), w),
+  ];
+
+  if (breakdown.products.length > 0) {
+    lines.push('-'.repeat(w));
+    lines.push('PRODUCTOS FACTURADOS:');
+    for (const prod of breakdown.products) {
+      lines.push(
+        padLine(
+          `${prod.quantity}x ${prod.name}`,
+          formatCurrency(prod.total, settings.currencySymbol),
+          w
+        )
+      );
+      lines.push(`   [${CATEGORY_LABELS[prod.category]}]`);
+    }
+  }
+
+  lines.push('-'.repeat(w));
+  lines.push('TOTAL VENTAS POR CATEGORIA:');
+  for (const cat of breakdown.categories) {
+    lines.push(
+      padLine(
+        `${cat.label} (${cat.units} u.):`,
+        formatCurrency(cat.total, settings.currencySymbol),
+        w
+      )
+    );
+  }
+
+  lines.push(
     '-'.repeat(w),
+    'METODOS DE PAGO:',
     padLine('Efectivo:', formatCurrency(shift.byMethod.efectivo || 0, settings.currencySymbol), w),
     padLine('Tarjeta:', formatCurrency(shift.byMethod.tarjeta || 0, settings.currencySymbol), w),
     padLine('Transferencia:', formatCurrency(shift.byMethod.transferencia || 0, settings.currencySymbol), w),
     padLine('Mixto:', formatCurrency(shift.byMethod.mixto || 0, settings.currencySymbol), w),
     '='.repeat(w),
-    padLine('VENTA TOTAL:', formatCurrency(shift.totalSales, settings.currencySymbol), w),
-  ];
+    padLine('VENTA TOTAL:', formatCurrency(shift.totalSales, settings.currencySymbol), w)
+  );
 
   if (shift.status === 'cerrado' && shift.expectedCash !== null && shift.countedCash !== null) {
     lines.push('-'.repeat(w));
@@ -841,4 +929,166 @@ export function formatPlainTextShiftReport(shift: ShiftRecord, settings: Busines
   return lines.filter(Boolean).join('\n');
 }
 
+export function downloadShiftReportHtml(
+  shift: ShiftRecord,
+  settings: BusinessSettings,
+  invoices: Invoice[] = []
+): void {
+  const breakdown = computeShiftSalesBreakdown(shift, invoices);
 
+  const categoryRows = breakdown.categories
+    .map(
+      (cat) => `<tr>
+        <td><strong>${escapeHtml(cat.label)}</strong></td>
+        <td class="num">${cat.units} u.</td>
+        <td class="num"><strong>${escapeHtml(formatCurrency(cat.total, settings.currencySymbol))}</strong></td>
+      </tr>`
+    )
+    .join('');
+
+  const productRows =
+    breakdown.products.length > 0
+      ? breakdown.products
+          .map(
+            (prod, idx) => `<tr>
+              <td>${idx + 1}</td>
+              <td>${escapeHtml(prod.name)}</td>
+              <td>${escapeHtml(CATEGORY_LABELS[prod.category])}</td>
+              <td class="num">${prod.quantity}</td>
+              <td class="num"><strong>${escapeHtml(formatCurrency(prod.total, settings.currencySymbol))}</strong></td>
+            </tr>`
+          )
+          .join('')
+      : `<tr><td colspan="5" style="text-align:center;color:#64748b;">No se registraron productos facturados en este turno.</td></tr>`;
+
+  const cashReconHtml =
+    shift.status === 'cerrado' && shift.expectedCash !== null && shift.countedCash !== null
+      ? `<h2>Cuadre de Efectivo en Caja</h2>
+         <table>
+           <tbody>
+             <tr><td>Efectivo esperado</td><td class="num">${escapeHtml(formatCurrency(shift.expectedCash, settings.currencySymbol))}</td></tr>
+             <tr><td>Efectivo contado</td><td class="num">${escapeHtml(formatCurrency(shift.countedCash, settings.currencySymbol))}</td></tr>
+             <tr><td><strong>Diferencia</strong></td><td class="num"><strong>${escapeHtml(formatCurrency(shift.difference || 0, settings.currencySymbol))}</strong></td></tr>
+           </tbody>
+         </table>`
+      : '';
+
+  const notesHtml = shift.notes
+    ? `<p class="notes"><strong>Observaciones:</strong> ${escapeHtml(shift.notes)}</p>`
+    : '';
+
+  const html = `<!doctype html>
+<html lang="es">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Cierre de Ventas ${escapeHtml(shift.folio)} - ${escapeHtml(settings.businessName)}</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; color: #0f172a; background: #f8fafc; margin: 24px; }
+  .sheet { max-width: 780px; margin: 0 auto; background: #ffffff; border: 1px solid #cbd5e1; border-radius: 12px; padding: 28px; }
+  .header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; border-bottom: 2px solid #0f172a; padding-bottom: 14px; margin-bottom: 16px; }
+  h1 { margin: 0; font-size: 20px; }
+  .subtitle { font-size: 13px; font-weight: 700; color: #be123c; margin-top: 4px; }
+  .meta { font-size: 12px; color: #334155; display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 6px 16px; margin-bottom: 18px; }
+  h2 { font-size: 14px; text-transform: uppercase; letter-spacing: 0.04em; color: #1e293b; margin: 20px 0 8px; border-bottom: 1px solid #e2e8f0; padding-bottom: 4px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-bottom: 10px; }
+  th, td { padding: 7px 10px; border-bottom: 1px solid #e2e8f0; text-align: left; }
+  th { background: #f1f5f9; font-size: 11px; text-transform: uppercase; color: #475569; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; font-family: ui-monospace, SFMono-Regular, monospace; }
+  .total-box { display: flex; justify-content: space-between; align-items: center; background: #0f172a; color: #ffffff; padding: 14px 18px; border-radius: 10px; margin-top: 16px; font-size: 16px; font-weight: 800; }
+  .notes { font-size: 12px; background: #f8fafc; border: 1px solid #e2e8f0; padding: 10px 12px; border-radius: 8px; margin-top: 14px; }
+  .signature { margin-top: 36px; text-align: center; font-size: 12px; color: #334155; }
+  .actions { display: flex; justify-content: flex-end; gap: 10px; margin-bottom: 14px; }
+  .btn-print { background: #e11d48; color: #fff; border: 1px solid #9f1239; border-radius: 8px; padding: 8px 14px; font-weight: 700; font-size: 12px; cursor: pointer; }
+  @media print {
+    body { background: #fff; margin: 0; }
+    .sheet { border: none; padding: 0; }
+    .actions { display: none; }
+  }
+</style>
+</head>
+<body>
+  <div class="sheet">
+    <div class="actions">
+      <button type="button" class="btn-print" onclick="window.print()">Imprimir este cierre</button>
+    </div>
+    <div class="header">
+      <div>
+        <h1>${escapeHtml(settings.businessName)}</h1>
+        <div class="subtitle">${shift.status === 'abierto' ? 'REPORTE DE APERTURA DE TURNO' : 'REPORTE DE CIERRE DE VENTAS'}</div>
+      </div>
+      <div style="text-align:right;font-size:12px;">
+        <div><strong>Folio:</strong> ${escapeHtml(shift.folio)}</div>
+        <div><strong>Emitidas:</strong> ${shift.invoiceCount} · <strong>Anuladas:</strong> ${shift.voidedCount}</div>
+      </div>
+    </div>
+
+    <div class="meta">
+      <div><strong>Dueña / Responsable:</strong> ${escapeHtml(shift.ownerName)}</div>
+      <div><strong>Fondo inicial:</strong> ${escapeHtml(formatCurrency(shift.openingCash, settings.currencySymbol))}</div>
+      <div><strong>Apertura:</strong> ${escapeHtml(formatDateTime(shift.openedAt))}</div>
+      ${shift.closedAt ? `<div><strong>Cierre:</strong> ${escapeHtml(formatDateTime(shift.closedAt))}</div>` : ''}
+    </div>
+
+    <h2>Total de Ventas por Categoría</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Categoría</th>
+          <th class="num">Unidades</th>
+          <th class="num">Total Vendido</th>
+        </tr>
+      </thead>
+      <tbody>${categoryRows}</tbody>
+    </table>
+
+    <h2>Productos Facturados (${breakdown.totalUnits} pzas)</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Producto</th>
+          <th>Categoría</th>
+          <th class="num">Cant.</th>
+          <th class="num">Total</th>
+        </tr>
+      </thead>
+      <tbody>${productRows}</tbody>
+    </table>
+
+    <h2>Desglose por Método de Pago</h2>
+    <table>
+      <tbody>
+        <tr><td>Efectivo</td><td class="num">${escapeHtml(formatCurrency(shift.byMethod.efectivo || 0, settings.currencySymbol))}</td></tr>
+        <tr><td>Tarjeta</td><td class="num">${escapeHtml(formatCurrency(shift.byMethod.tarjeta || 0, settings.currencySymbol))}</td></tr>
+        <tr><td>Transferencia</td><td class="num">${escapeHtml(formatCurrency(shift.byMethod.transferencia || 0, settings.currencySymbol))}</td></tr>
+        <tr><td>Mixto</td><td class="num">${escapeHtml(formatCurrency(shift.byMethod.mixto || 0, settings.currencySymbol))}</td></tr>
+      </tbody>
+    </table>
+
+    <div class="total-box">
+      <span>VENTA TOTAL DEL CIERRE</span>
+      <span>${escapeHtml(formatCurrency(shift.totalSales, settings.currencySymbol))}</span>
+    </div>
+
+    ${cashReconHtml}
+    ${notesHtml}
+
+    <div class="signature">
+      <p>____________________________________</p>
+      <p><strong>Firma:</strong> ${escapeHtml(shift.ownerName)}</p>
+    </div>
+  </div>
+</body>
+</html>`;
+
+  const blob = new Blob([html], { type: 'text/html;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `cierre_ventas_${shift.folio}_${shift.ownerName.replace(/\s+/g, '_')}.html`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}

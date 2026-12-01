@@ -33,6 +33,8 @@ import {
   ShiftRecord,
 } from './types/pos';
 import {
+  CATEGORY_LABELS,
+  computeShiftSalesBreakdown,
   formatCurrency,
   formatDateTime,
   getInvoiceOwnerLabel,
@@ -47,6 +49,7 @@ import {
   buildEscPosTestPage,
   connectWebSerialPrinter,
   connectWebUsbPrinter,
+  downloadShiftReportHtml,
   formatPlainTextReceipt,
   formatPlainTextShiftReport,
   sendBytesToWebSerial,
@@ -112,6 +115,7 @@ export default function App() {
   const [connectedPrinter, setConnectedPrinter] = useState<ConnectedHardwarePrinter | null>(null);
   const usbDeviceRef = useRef<WebUSBDeviceLike | null>(null);
   const serialPortRef = useRef<WebSerialPortLike | null>(null);
+  const skipNextPersistRef = useRef(false);
 
   // Restore durable session cookie on page load / refresh
   useEffect(() => {
@@ -380,6 +384,10 @@ export default function App() {
   // Persist changes to server whenever store updates after hydration
   useEffect(() => {
     if (!authStatus.authenticated || !storeHydrated) return;
+    if (skipNextPersistRef.current) {
+      skipNextPersistRef.current = false;
+      return;
+    }
     const payload: PersistedAppState = {
       products,
       customers,
@@ -480,8 +488,8 @@ export default function App() {
       setPrintErrorToast(null);
       if (settings.printerMode === 'python_bridge') {
         try {
-          const bytes = buildEscPosShiftReport(shift, settings);
-          const text = formatPlainTextShiftReport(shift, settings);
+          const bytes = buildEscPosShiftReport(shift, settings, invoices);
+          const text = formatPlainTextShiftReport(shift, settings, invoices);
           if (settings.useRenderRelay) {
             const headers = await getAuthHeaders();
             await sendToRenderRelay(headers, bytes, text, shift.folio);
@@ -498,7 +506,7 @@ export default function App() {
         }
       } else if (settings.printerMode === 'webusb' && usbDeviceRef.current) {
         try {
-          const bytes = buildEscPosShiftReport(shift, settings);
+          const bytes = buildEscPosShiftReport(shift, settings, invoices);
           await sendBytesToWebUsb(usbDeviceRef.current, bytes);
           return;
         } catch {
@@ -506,7 +514,7 @@ export default function App() {
         }
       } else if (settings.printerMode === 'webserial' && serialPortRef.current) {
         try {
-          const bytes = buildEscPosShiftReport(shift, settings);
+          const bytes = buildEscPosShiftReport(shift, settings, invoices);
           await sendBytesToWebSerial(serialPortRef.current, bytes);
           return;
         } catch {
@@ -515,7 +523,14 @@ export default function App() {
       }
       queueBrowserPrint({ kind: 'shift', shift });
     },
-    [getAuthHeaders, queueBrowserPrint, settings]
+    [getAuthHeaders, invoices, queueBrowserPrint, settings]
+  );
+
+  const handleDownloadShift = useCallback(
+    (shift: ShiftRecord) => {
+      downloadShiftReportHtml(shift, settings, invoices);
+    },
+    [invoices, settings]
   );
 
   const handleIssueInvoice = (
@@ -671,8 +686,8 @@ export default function App() {
     countedCash: number;
     notes: string;
     printReport: boolean;
-  }) => {
-    if (!activeShift) return;
+  }): ShiftRecord | null => {
+    if (!activeShift) return null;
     const openedMs = new Date(activeShift.openedAt).getTime();
     const shiftInvoices = invoices.filter(
       (inv) => new Date(inv.createdAt).getTime() >= openedMs
@@ -730,6 +745,7 @@ export default function App() {
     if (payload.printReport) {
       void executeShiftPrint(closedShift);
     }
+    return closedShift;
   };
 
   const handleVoidInvoice = (invoiceId: string) => {
@@ -861,6 +877,69 @@ export default function App() {
 
   const handleAddCustomer = (customer: Customer) => {
     setCustomers((prev) => [...prev, customer]);
+  };
+
+  const handleResetSystem = async (
+    password: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const res = await fetch('/api/store/reset', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({ password }),
+      });
+
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        state?: Partial<PersistedAppState>;
+      };
+
+      if (res.status === 401 && data.error?.includes('expiró')) {
+        setStoreHydrated(false);
+        setAuthStatus((prev) => ({
+          ...prev,
+          authenticated: false,
+          username: null,
+        }));
+        return { ok: false, error: data.error };
+      }
+
+      if (!res.ok || !data.ok) {
+        return {
+          ok: false,
+          error: data.error || 'No se pudo completar el reinicio del sistema.',
+        };
+      }
+
+      const clean = data.state;
+      skipNextPersistRef.current = true;
+      setProducts(Array.isArray(clean?.products) ? clean.products : []);
+      setCustomers(
+        Array.isArray(clean?.customers) && clean.customers.length > 0
+          ? clean.customers
+          : [DEFAULT_CUSTOMERS[0]]
+      );
+      setInvoices(Array.isArray(clean?.invoices) ? clean.invoices : []);
+      setShifts(Array.isArray(clean?.shifts) ? clean.shifts : []);
+      setSettings(clean?.settings ? { ...DEFAULT_SETTINGS, ...clean.settings } : { ...DEFAULT_SETTINGS });
+      setInventory(
+        Array.isArray(clean?.inventory) && clean.inventory.length > 0
+          ? clean.inventory
+          : createDefaultInventory()
+      );
+      setLastIssuedInvoice(null);
+      setModalPreviewInvoice(null);
+      setPrintTarget(null);
+
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Error de conexión al intentar reiniciar el sistema.' };
+    }
   };
 
   const handleConnectWebUsb = async () => {
@@ -1174,7 +1253,7 @@ export default function App() {
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-900 hover:border-rose-500 hover:text-rose-800 hover:bg-rose-50 font-semibold transition-colors"
             >
               <LogOut className="w-3.5 h-3.5" />
-              Cerrar Sesión ({authStatus.username})
+              Cerrar Sesión ({authStatus.username || 'Azira'})
             </button>
           </div>
         </div>
@@ -1241,6 +1320,7 @@ export default function App() {
                   settings={settings}
                   onSaveProduct={handleSaveProduct}
                   onDeleteProduct={handleDeleteProduct}
+                  onResetSystem={handleResetSystem}
                 />
               )}
 
@@ -1349,6 +1429,7 @@ export default function App() {
           onOpenShift={handleOpenShift}
           onCloseShift={handleCloseShift}
           onReprintShift={(s) => void executeShiftPrint(s)}
+          onDownloadShift={handleDownloadShift}
         />
       </div>
 
@@ -1358,110 +1439,151 @@ export default function App() {
           <ReceiptPreview invoice={printTarget.invoice} settings={settings} isPrintView />
         )}
 
-        {printTarget?.kind === 'shift' && (
-          <div
-            className={`bg-white text-black font-mono mx-auto p-2 ${
-              settings.paperWidth === '58mm'
-                ? 'receipt-paper-58mm'
-                : settings.paperWidth === '80mm'
-                ? 'receipt-paper-80mm'
-                : 'receipt-paper-carta'
-            }`}
-          >
-            <div className="text-center border-b border-dashed border-black pb-2 mb-2">
-              <p className="font-bold text-sm">{settings.businessName}</p>
-              <p className="text-xs font-bold mt-1">
-                {printTarget.shift.status === 'abierto'
-                  ? 'REPORTE DE APERTURA DE TURNO'
-                  : 'REPORTE DE CIERRE DE TURNO'}
-              </p>
-              <p className="text-[11px]">Folio: {printTarget.shift.folio}</p>
-            </div>
+        {printTarget?.kind === 'shift' && (() => {
+          const shift = printTarget.shift;
+          const breakdown = computeShiftSalesBreakdown(shift, invoices);
 
-            <div className="space-y-1 text-xs border-b border-dashed border-black pb-2 mb-2">
-              <p className="font-bold">Dueña: {printTarget.shift.ownerName}</p>
-              <p className="tabular-nums">
-                Apertura: {formatDateTime(printTarget.shift.openedAt)}
-              </p>
-              {printTarget.shift.closedAt && (
-                <p className="tabular-nums">
-                  Cierre: {formatDateTime(printTarget.shift.closedAt)}
+          return (
+            <div
+              className={`bg-white text-black font-mono mx-auto p-2 ${
+                settings.paperWidth === '58mm'
+                  ? 'receipt-paper-58mm'
+                  : settings.paperWidth === '80mm'
+                  ? 'receipt-paper-80mm'
+                  : 'receipt-paper-carta'
+              }`}
+            >
+              <div className="text-center border-b border-dashed border-black pb-2 mb-2">
+                <p className="font-bold text-sm">{settings.businessName}</p>
+                <p className="text-xs font-bold mt-1">
+                  {shift.status === 'abierto'
+                    ? 'REPORTE DE APERTURA DE TURNO'
+                    : 'REPORTE DE CIERRE DE VENTAS'}
                 </p>
-              )}
-            </div>
+                <p className="text-[11px]">Folio: {shift.folio}</p>
+              </div>
 
-            <div className="space-y-1 text-xs border-b border-dashed border-black pb-2 mb-2">
-              <div className="flex justify-between">
-                <span>Fondo inicial:</span>
-                <span>
-                  {formatCurrency(printTarget.shift.openingCash, settings.currencySymbol)}
-                </span>
+              <div className="space-y-1 text-xs border-b border-dashed border-black pb-2 mb-2">
+                <p className="font-bold">Dueña: {shift.ownerName}</p>
+                <p className="tabular-nums">
+                  Apertura: {formatDateTime(shift.openedAt)}
+                </p>
+                {shift.closedAt && (
+                  <p className="tabular-nums">
+                    Cierre: {formatDateTime(shift.closedAt)}
+                  </p>
+                )}
               </div>
-              <div className="flex justify-between">
-                <span>Facturas emitidas:</span>
-                <span>{printTarget.shift.invoiceCount}</span>
-              </div>
-              <div className="flex justify-between">
-                <span>Facturas anuladas:</span>
-                <span>{printTarget.shift.voidedCount}</span>
-              </div>
-            </div>
 
-            <div className="space-y-1 text-xs border-b border-dashed border-black pb-2 mb-2">
-              {(['efectivo', 'tarjeta', 'transferencia', 'mixto'] as const).map((m) => (
-                <div key={m} className="flex justify-between">
-                  <span>{PAYMENT_METHOD_LABELS[m]}:</span>
+              <div className="space-y-1 text-xs border-b border-dashed border-black pb-2 mb-2">
+                <div className="flex justify-between">
+                  <span>Fondo inicial:</span>
                   <span>
-                    {formatCurrency(
-                      printTarget.shift.byMethod[m] || 0,
-                      settings.currencySymbol
-                    )}
+                    {formatCurrency(shift.openingCash, settings.currencySymbol)}
                   </span>
                 </div>
-              ))}
-              <div className="flex justify-between text-sm font-bold pt-1 border-t border-dashed border-black">
-                <span>VENTA TOTAL:</span>
-                <span>
-                  {formatCurrency(printTarget.shift.totalSales, settings.currencySymbol)}
-                </span>
+                <div className="flex justify-between">
+                  <span>Facturas emitidas:</span>
+                  <span>{shift.invoiceCount}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Facturas anuladas:</span>
+                  <span>{shift.voidedCount}</span>
+                </div>
               </div>
-            </div>
 
-            {printTarget.shift.status === 'cerrado' &&
-              printTarget.shift.expectedCash !== null &&
-              printTarget.shift.countedCash !== null && (
+              {breakdown.products.length > 0 && (
                 <div className="space-y-1 text-xs border-b border-dashed border-black pb-2 mb-2">
-                  <div className="flex justify-between">
-                    <span>Efectivo esperado:</span>
-                    <span>
-                      {formatCurrency(printTarget.shift.expectedCash, settings.currencySymbol)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>Efectivo contado:</span>
-                    <span>
-                      {formatCurrency(printTarget.shift.countedCash, settings.currencySymbol)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between font-bold">
-                    <span>Diferencia:</span>
-                    <span>
-                      {formatCurrency(printTarget.shift.difference || 0, settings.currencySymbol)}
-                    </span>
-                  </div>
+                  <p className="font-bold">PRODUCTOS FACTURADOS:</p>
+                  {breakdown.products.map((prod) => (
+                    <div key={prod.key} className="space-y-0.5">
+                      <div className="flex justify-between gap-2">
+                        <span className="truncate">
+                          {prod.quantity}x {prod.name}
+                        </span>
+                        <span className="shrink-0 tabular-nums">
+                          {formatCurrency(prod.total, settings.currencySymbol)}
+                        </span>
+                      </div>
+                      <p className="text-[10px] pl-2">
+                        [{CATEGORY_LABELS[prod.category]}]
+                      </p>
+                    </div>
+                  ))}
                 </div>
               )}
 
-            {printTarget.shift.notes && (
-              <p className="text-[11px] mb-3">Notas: {printTarget.shift.notes}</p>
-            )}
+              <div className="space-y-1 text-xs border-b border-dashed border-black pb-2 mb-2">
+                <p className="font-bold">TOTAL VENTAS POR CATEGORÍA:</p>
+                {breakdown.categories.map((cat) => (
+                  <div key={cat.category} className="flex justify-between">
+                    <span>
+                      {cat.label} ({cat.units} u.):
+                    </span>
+                    <span className="font-bold tabular-nums">
+                      {formatCurrency(cat.total, settings.currencySymbol)}
+                    </span>
+                  </div>
+                ))}
+              </div>
 
-            <div className="text-center text-xs pt-6">
-              <p>____________________________</p>
-              <p className="mt-1 font-semibold">Firma: {printTarget.shift.ownerName}</p>
+              <div className="space-y-1 text-xs border-b border-dashed border-black pb-2 mb-2">
+                <p className="font-bold">MÉTODOS DE PAGO:</p>
+                {(['efectivo', 'tarjeta', 'transferencia', 'mixto'] as const).map((m) => (
+                  <div key={m} className="flex justify-between">
+                    <span>{PAYMENT_METHOD_LABELS[m]}:</span>
+                    <span>
+                      {formatCurrency(
+                        shift.byMethod[m] || 0,
+                        settings.currencySymbol
+                      )}
+                    </span>
+                  </div>
+                ))}
+                <div className="flex justify-between text-sm font-bold pt-1 border-t border-dashed border-black">
+                  <span>VENTA TOTAL:</span>
+                  <span>
+                    {formatCurrency(shift.totalSales, settings.currencySymbol)}
+                  </span>
+                </div>
+              </div>
+
+              {shift.status === 'cerrado' &&
+                shift.expectedCash !== null &&
+                shift.countedCash !== null && (
+                  <div className="space-y-1 text-xs border-b border-dashed border-black pb-2 mb-2">
+                    <div className="flex justify-between">
+                      <span>Efectivo esperado:</span>
+                      <span>
+                        {formatCurrency(shift.expectedCash, settings.currencySymbol)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>Efectivo contado:</span>
+                      <span>
+                        {formatCurrency(shift.countedCash, settings.currencySymbol)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between font-bold">
+                      <span>Diferencia:</span>
+                      <span>
+                        {formatCurrency(shift.difference || 0, settings.currencySymbol)}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+              {shift.notes && (
+                <p className="text-[11px] mb-3">Notas: {shift.notes}</p>
+              )}
+
+              <div className="text-center text-xs pt-6">
+                <p>____________________________</p>
+                <p className="mt-1 font-semibold">Firma: {shift.ownerName}</p>
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
       </div>
     </MotionConfig>
   );
