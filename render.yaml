@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: victor-duran-work-system
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: SQL_HOST
+        sync: false
+      - key: SQL_PORT
+        value: "5432"
+      - key: SQL_DB_NAME
+        sync: false
+      - key: SQL_USER
+        sync: false
+      - key: SQL_PASSWORD
+        sync: false

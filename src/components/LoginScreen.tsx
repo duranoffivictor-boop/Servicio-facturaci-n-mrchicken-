@@ -54,6 +54,10 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         setError('Se cerró la ventana de inicio de sesión antes de completar el acceso.');
       } else if (code === 'auth/popup-blocked') {
         setError('El navegador bloqueó la ventana emergente. Permite ventanas emergentes e intenta de nuevo.');
+      } else if (code === 'auth/unauthorized-domain') {
+        setError(
+          'Este dominio aún no está autorizado en Firebase para Google. Usa "Saltar paso de Google" para entrar directo con tu usuario y contraseña.'
+        );
       } else {
         setError('No se pudo iniciar sesión con Google. Intenta nuevamente.');
       }

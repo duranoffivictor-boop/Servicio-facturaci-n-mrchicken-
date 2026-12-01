@@ -1,4 +1,5 @@
 import { asc, eq, sql } from 'drizzle-orm';
+import { withAutoSchema } from './bootstrapSchema.ts';
 import { db } from './index.ts';
 import { appCredentials } from './schema.ts';
 
@@ -13,11 +14,13 @@ export async function getAppCredentialForUser(
   userUid: string
 ): Promise<AppCredentialRecord | null> {
   try {
-    const rows = await db
-      .select()
-      .from(appCredentials)
-      .where(eq(appCredentials.userUid, userUid))
-      .limit(1);
+    const rows = await withAutoSchema(() =>
+      db
+        .select()
+        .from(appCredentials)
+        .where(eq(appCredentials.userUid, userUid))
+        .limit(1)
+    );
 
     if (rows.length === 0) return null;
     return {
@@ -38,12 +41,14 @@ export async function findAppCredentialByUsername(
   username: string
 ): Promise<AppCredentialRecord | null> {
   try {
-    const rows = await db
-      .select()
-      .from(appCredentials)
-      .where(sql`lower(${appCredentials.username}) = lower(${username})`)
-      .orderBy(asc(appCredentials.id))
-      .limit(1);
+    const rows = await withAutoSchema(() =>
+      db
+        .select()
+        .from(appCredentials)
+        .where(sql`lower(${appCredentials.username}) = lower(${username})`)
+        .orderBy(asc(appCredentials.id))
+        .limit(1)
+    );
 
     if (rows.length === 0) return null;
     return {
@@ -62,11 +67,13 @@ export async function findAppCredentialByUsername(
 
 export async function getFirstAppCredential(): Promise<AppCredentialRecord | null> {
   try {
-    const rows = await db
-      .select()
-      .from(appCredentials)
-      .orderBy(asc(appCredentials.id))
-      .limit(1);
+    const rows = await withAutoSchema(() =>
+      db
+        .select()
+        .from(appCredentials)
+        .orderBy(asc(appCredentials.id))
+        .limit(1)
+    );
 
     if (rows.length === 0) return null;
     return {
@@ -90,23 +97,25 @@ export async function upsertAppCredentialForUser(
   hash: string
 ): Promise<AppCredentialRecord> {
   try {
-    const rows = await db
-      .insert(appCredentials)
-      .values({
-        userUid,
-        username,
-        salt,
-        hash,
-      })
-      .onConflictDoUpdate({
-        target: appCredentials.userUid,
-        set: {
+    const rows = await withAutoSchema(() =>
+      db
+        .insert(appCredentials)
+        .values({
+          userUid,
           username,
           salt,
           hash,
-        },
-      })
-      .returning();
+        })
+        .onConflictDoUpdate({
+          target: appCredentials.userUid,
+          set: {
+            username,
+            salt,
+            hash,
+          },
+        })
+        .returning()
+    );
 
     return {
       userUid: rows[0].userUid,

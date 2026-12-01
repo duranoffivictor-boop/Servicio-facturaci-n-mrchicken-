@@ -1,29 +1,34 @@
 import crypto from 'node:crypto';
 import { eq } from 'drizzle-orm';
+import { withAutoSchema } from './bootstrapSchema.ts';
 import { db } from './index.ts';
 import { printerRelays } from './schema.ts';
 
 export async function getOrCreateRelayKey(userUid: string): Promise<string> {
   try {
-    const existing = await db
-      .select()
-      .from(printerRelays)
-      .where(eq(printerRelays.userUid, userUid))
-      .limit(1);
+    const existing = await withAutoSchema(() =>
+      db
+        .select()
+        .from(printerRelays)
+        .where(eq(printerRelays.userUid, userUid))
+        .limit(1)
+    );
 
     if (existing.length > 0) {
       return existing[0].relayKey;
     }
 
     const newKey = crypto.randomBytes(24).toString('hex');
-    const inserted = await db
-      .insert(printerRelays)
-      .values({ userUid, relayKey: newKey })
-      .onConflictDoUpdate({
-        target: printerRelays.userUid,
-        set: { userUid },
-      })
-      .returning();
+    const inserted = await withAutoSchema(() =>
+      db
+        .insert(printerRelays)
+        .values({ userUid, relayKey: newKey })
+        .onConflictDoUpdate({
+          target: printerRelays.userUid,
+          set: { userUid },
+        })
+        .returning()
+    );
 
     return inserted[0].relayKey;
   } catch (error) {
@@ -37,14 +42,16 @@ export async function getOrCreateRelayKey(userUid: string): Promise<string> {
 export async function rotateRelayKey(userUid: string): Promise<string> {
   try {
     const newKey = crypto.randomBytes(24).toString('hex');
-    const updated = await db
-      .insert(printerRelays)
-      .values({ userUid, relayKey: newKey })
-      .onConflictDoUpdate({
-        target: printerRelays.userUid,
-        set: { relayKey: newKey },
-      })
-      .returning();
+    const updated = await withAutoSchema(() =>
+      db
+        .insert(printerRelays)
+        .values({ userUid, relayKey: newKey })
+        .onConflictDoUpdate({
+          target: printerRelays.userUid,
+          set: { relayKey: newKey },
+        })
+        .returning()
+    );
 
     return updated[0].relayKey;
   } catch (error) {
@@ -57,11 +64,13 @@ export async function rotateRelayKey(userUid: string): Promise<string> {
 
 export async function findUserUidByRelayKey(relayKey: string): Promise<string | null> {
   try {
-    const rows = await db
-      .select()
-      .from(printerRelays)
-      .where(eq(printerRelays.relayKey, relayKey))
-      .limit(1);
+    const rows = await withAutoSchema(() =>
+      db
+        .select()
+        .from(printerRelays)
+        .where(eq(printerRelays.relayKey, relayKey))
+        .limit(1)
+    );
 
     return rows.length > 0 ? rows[0].userUid : null;
   } catch (error) {

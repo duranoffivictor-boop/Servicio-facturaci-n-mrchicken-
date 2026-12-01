@@ -1,4 +1,5 @@
 import { asc, eq } from 'drizzle-orm';
+import { withAutoSchema } from './bootstrapSchema.ts';
 import { db } from './index.ts';
 import {
   businessSettings,
@@ -38,33 +39,35 @@ function normalizeCategory(raw: string): ProductCategory {
 export async function getPosStateForUser(userUid: string): Promise<PersistedPosState | null> {
   try {
     const [settingsRows, productRows, customerRows, invoiceRows, shiftRows] =
-      await Promise.all([
-        db
-          .select()
-          .from(businessSettings)
-          .where(eq(businessSettings.userUid, userUid))
-          .limit(1),
-        db
-          .select()
-          .from(products)
-          .where(eq(products.userUid, userUid))
-          .orderBy(asc(products.sortOrder), asc(products.rowId)),
-        db
-          .select()
-          .from(customers)
-          .where(eq(customers.userUid, userUid))
-          .orderBy(asc(customers.sortOrder), asc(customers.rowId)),
-        db
-          .select()
-          .from(invoices)
-          .where(eq(invoices.userUid, userUid))
-          .orderBy(asc(invoices.sortOrder), asc(invoices.rowId)),
-        db
-          .select()
-          .from(shifts)
-          .where(eq(shifts.userUid, userUid))
-          .orderBy(asc(shifts.sortOrder), asc(shifts.rowId)),
-      ]);
+      await withAutoSchema(() =>
+        Promise.all([
+          db
+            .select()
+            .from(businessSettings)
+            .where(eq(businessSettings.userUid, userUid))
+            .limit(1),
+          db
+            .select()
+            .from(products)
+            .where(eq(products.userUid, userUid))
+            .orderBy(asc(products.sortOrder), asc(products.rowId)),
+          db
+            .select()
+            .from(customers)
+            .where(eq(customers.userUid, userUid))
+            .orderBy(asc(customers.sortOrder), asc(customers.rowId)),
+          db
+            .select()
+            .from(invoices)
+            .where(eq(invoices.userUid, userUid))
+            .orderBy(asc(invoices.sortOrder), asc(invoices.rowId)),
+          db
+            .select()
+            .from(shifts)
+            .where(eq(shifts.userUid, userUid))
+            .orderBy(asc(shifts.sortOrder), asc(shifts.rowId)),
+        ])
+      );
 
     const hasAnyData =
       settingsRows.length > 0 ||
@@ -161,7 +164,8 @@ export async function savePosStateForUser(
   state: PersistedPosState
 ): Promise<void> {
   try {
-    await db.transaction(async (tx) => {
+    await withAutoSchema(() =>
+      db.transaction(async (tx) => {
       if (state.settings && typeof state.settings === 'object') {
         await tx
           .insert(businessSettings)
@@ -270,7 +274,8 @@ export async function savePosStateForUser(
           }))
         );
       }
-    });
+      })
+    );
   } catch (error) {
     console.error('Database write failed in savePosStateForUser:', error);
     throw new Error('No se pudieron guardar los datos en la base de datos.', {

@@ -148,13 +148,6 @@ function constantTimeStringEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function getEnvAdminConfig(): { username: string; passcode: string } | null {
-  const passcode = process.env.ADMIN_PASSCODE?.trim();
-  if (!passcode) return null;
-  const username = process.env.ADMIN_USERNAME?.trim() || 'Azira';
-  return { username, passcode };
-}
-
 function signAppUnlockToken(uid: string, username: string): string {
   const payload = {
     uid,
@@ -283,8 +276,13 @@ async function requirePosSession(
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use(express.json({ limit: '12mb' }));
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true });
+  });
 
   // Secondary POS credential status (Step 2 after Google Sign-In)
   app.get('/api/app-auth/status', requireAuth, async (req: AuthRequest, res: Response) => {
@@ -295,9 +293,8 @@ async function startServer() {
     }
 
     try {
-      const envAdmin = getEnvAdminConfig();
-      const stored = envAdmin ? null : await resolveOrMigrateCredential(uid);
-      const needsSetup = !envAdmin && !stored;
+      const stored = await resolveOrMigrateCredential(uid);
+      const needsSetup = !stored;
 
       const rawHeader = req.headers['x-app-token'];
       const appToken = typeof rawHeader === 'string' ? rawHeader.trim() : '';
@@ -324,9 +321,8 @@ async function startServer() {
     }
 
     try {
-      const envAdmin = getEnvAdminConfig();
-      const existing = envAdmin ? null : await resolveOrMigrateCredential(uid);
-      if (envAdmin || existing) {
+      const existing = await resolveOrMigrateCredential(uid);
+      if (existing) {
         res.status(409).json({ error: 'La cuenta de acceso ya fue configurada.' });
         return;
       }
@@ -388,28 +384,17 @@ async function startServer() {
     }
 
     try {
-      let valid = false;
-      const envAdmin = getEnvAdminConfig();
-      if (envAdmin) {
-        const userMatch = constantTimeStringEqual(
-          username.toLowerCase(),
-          envAdmin.username.toLowerCase()
-        );
-        const passMatch = constantTimeStringEqual(password, envAdmin.passcode);
-        valid = userMatch && passMatch;
-      } else {
-        const stored = await resolveOrMigrateCredential(uid);
-        if (!stored) {
-          res.status(409).json({ error: 'Debes registrar tu usuario y contraseña primero.' });
-          return;
-        }
-        const userMatch = constantTimeStringEqual(
-          username.toLowerCase(),
-          stored.username.toLowerCase()
-        );
-        const passMatch = verifyPassword(password, stored.salt, stored.hash);
-        valid = userMatch && passMatch;
+      const stored = await resolveOrMigrateCredential(uid);
+      if (!stored) {
+        res.status(409).json({ error: 'Debes registrar tu usuario y contraseña primero.' });
+        return;
       }
+      const userMatch = constantTimeStringEqual(
+        username.toLowerCase(),
+        stored.username.toLowerCase()
+      );
+      const passMatch = verifyPassword(password, stored.salt, stored.hash);
+      const valid = userMatch && passMatch;
 
       if (!valid) {
         const currentFailures = (attempt?.failures || 0) + 1;
@@ -423,10 +408,10 @@ async function startServer() {
       }
 
       loginAttempts.delete(attemptKey);
-      const appToken = signAppUnlockToken(uid, username);
+      const appToken = signAppUnlockToken(uid, stored.username);
       res.json({
         appToken,
-        username,
+        username: stored.username,
         ownerName: 'Azira Arcia',
       });
     } catch (error) {
@@ -438,9 +423,8 @@ async function startServer() {
   // Direct POS credential status (when user skips Google Sign-In)
   app.get('/api/app-auth/direct-status', async (req: Request, res: Response) => {
     try {
-      const envAdmin = getEnvAdminConfig();
-      const stored = envAdmin ? null : await resolveOrMigrateFirstCredential();
-      const needsSetup = !envAdmin && !stored;
+      const stored = await resolveOrMigrateFirstCredential();
+      const needsSetup = !stored;
 
       const rawHeader = req.headers['x-app-token'];
       const appToken = typeof rawHeader === 'string' ? rawHeader.trim() : '';
@@ -461,9 +445,8 @@ async function startServer() {
   // One-time direct setup when skipping Google Sign-In
   app.post('/api/app-auth/direct-setup', async (req: Request, res: Response) => {
     try {
-      const envAdmin = getEnvAdminConfig();
-      const existing = envAdmin ? null : await resolveOrMigrateFirstCredential();
-      if (envAdmin || existing) {
+      const existing = await resolveOrMigrateFirstCredential();
+      if (existing) {
         res.status(409).json({ error: 'La cuenta de acceso ya fue configurada.' });
         return;
       }
@@ -524,48 +507,30 @@ async function startServer() {
       let targetUid = LOCAL_OWNER_UID;
       let resolvedUsername = username;
 
-      const envAdmin = getEnvAdminConfig();
-      if (envAdmin) {
+      let stored = await findAppCredentialByUsername(username);
+      if (!stored) {
+        const anyStored = await resolveOrMigrateFirstCredential();
+        if (!anyStored) {
+          res.status(409).json({ error: 'Debes registrar tu usuario y contraseña primero.' });
+          return;
+        }
+        if (
+          constantTimeStringEqual(username.toLowerCase(), anyStored.username.toLowerCase())
+        ) {
+          stored = anyStored;
+        }
+      }
+
+      if (stored) {
         const userMatch = constantTimeStringEqual(
           username.toLowerCase(),
-          envAdmin.username.toLowerCase()
+          stored.username.toLowerCase()
         );
-        const passMatch = constantTimeStringEqual(password, envAdmin.passcode);
+        const passMatch = verifyPassword(password, stored.salt, stored.hash);
         valid = userMatch && passMatch;
         if (valid) {
-          const existing = await getFirstAppCredential();
-          targetUid = existing?.userUid || LOCAL_OWNER_UID;
-          if (targetUid === LOCAL_OWNER_UID) {
-            await getOrCreateUser(LOCAL_OWNER_UID, LOCAL_OWNER_EMAIL);
-          }
-          resolvedUsername = envAdmin.username;
-        }
-      } else {
-        let stored = await findAppCredentialByUsername(username);
-        if (!stored) {
-          const anyStored = await resolveOrMigrateFirstCredential();
-          if (!anyStored) {
-            res.status(409).json({ error: 'Debes registrar tu usuario y contraseña primero.' });
-            return;
-          }
-          if (
-            constantTimeStringEqual(username.toLowerCase(), anyStored.username.toLowerCase())
-          ) {
-            stored = anyStored;
-          }
-        }
-
-        if (stored) {
-          const userMatch = constantTimeStringEqual(
-            username.toLowerCase(),
-            stored.username.toLowerCase()
-          );
-          const passMatch = verifyPassword(password, stored.salt, stored.hash);
-          valid = userMatch && passMatch;
-          if (valid) {
-            targetUid = stored.userUid;
-            resolvedUsername = stored.username;
-          }
+          targetUid = stored.userUid;
+          resolvedUsername = stored.username;
         }
       }
 
@@ -840,17 +805,21 @@ async function startServer() {
       };
 
       bucket.waiter = onJob;
-      req.on('close', () => {
-        clearTimeout(timer);
-        if (bucket.waiter === onJob) {
-          bucket.waiter = null;
+      res.on('close', () => {
+        if (!res.writableEnded) {
+          clearTimeout(timer);
+          if (bucket.waiter === onJob) {
+            bucket.waiter = null;
+          }
+          resolve(null);
         }
-        resolve(null);
       });
     });
 
     bucket.lastSeenAt = Date.now();
-    res.json({ job });
+    if (!res.headersSent && !res.writableEnded) {
+      res.json({ job });
+    }
   });
 
   app.post('/api/printer-relay/ack', async (req, res: Response) => {
@@ -914,6 +883,9 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
+    app.use('/api', (_req: Request, res: Response) => {
+      res.status(404).json({ error: 'Ruta de API no encontrada' });
+    });
     const distDir = path.resolve(ROOT_DIR, 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res: Response) => {
