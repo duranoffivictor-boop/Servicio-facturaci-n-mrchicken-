@@ -1,7 +1,8 @@
 import type { NextFunction, Request, Response } from 'express';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import { adminAuth } from '../lib/firebase-admin.ts';
-import { getOrCreateUser } from '../db/users.ts';
+import { getFirstAppCredential } from '../db/credentials.ts';
+import { getUserByUid } from '../db/users.ts';
 
 export interface AuthRequest extends Request {
   user?: DecodedIdToken;
@@ -26,11 +27,27 @@ export const requireAuth = async (
 
   try {
     const decodedToken = await adminAuth.verifyIdToken(token);
-    await getOrCreateUser(decodedToken.uid, decodedToken.email || '');
+    const [existingUser, configuredCredential] = await Promise.all([
+      getUserByUid(decodedToken.uid),
+      getFirstAppCredential(),
+    ]);
+
+    if (
+      !existingUser ||
+      !configuredCredential ||
+      configuredCredential.userUid !== decodedToken.uid
+    ) {
+      res.status(403).json({
+        error:
+          'Acceso denegado: la creación de nuevas cuentas está deshabilitada. Solo el usuario autorizado puede ingresar.',
+      });
+      return;
+    }
+
     req.user = decodedToken;
     next();
   } catch (error) {
-    console.error('Error verifying Firebase ID token or syncing user:', error);
+    console.error('Error verifying Firebase ID token or checking authorized user:', error);
     res.status(401).json({ error: 'Sesión inválida o expirada' });
   }
 };

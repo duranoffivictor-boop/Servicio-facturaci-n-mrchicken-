@@ -57,23 +57,23 @@ interface PersistedAppState {
 }
 
 export default function App() {
-  // Authentication state: Step 1 Google ID token (optional) + Step 2 App username/password token (strictly in memory)
+  // Authentication state backed by durable server HttpOnly cookie session
   const [authStatus, setAuthStatus] = useState<{
-    checkingGoogle: boolean;
+    checkingSession: boolean;
     checkingAppAuth: boolean;
-    needsSetup: boolean;
+    authError: string | null;
     skippedGoogle: boolean;
     googleUser: { email: string; token: string } | null;
-    appToken: string | null;
+    authenticated: boolean;
     username: string | null;
     ownerName: string;
   }>({
-    checkingGoogle: true,
+    checkingSession: true,
     checkingAppAuth: false,
-    needsSetup: false,
+    authError: null,
     skippedGoogle: false,
     googleUser: null,
-    appToken: null,
+    authenticated: false,
     username: null,
     ownerName: 'Azira Arcia',
   });
@@ -101,86 +101,152 @@ export default function App() {
   const usbDeviceRef = useRef<WebUSBDeviceLike | null>(null);
   const serialPortRef = useRef<WebSerialPortLike | null>(null);
 
-  // Subscribe to Firebase Google Auth session (tokens stay strictly in memory)
+  // Restore durable session cookie on page load / refresh
+  useEffect(() => {
+    let active = true;
+    const restoreSession = async () => {
+      try {
+        const res = await fetch('/api/app-auth/session', {
+          credentials: 'include',
+        });
+        if (!res.ok) {
+          if (active) {
+            setAuthStatus((prev) => ({
+              ...prev,
+              checkingSession: false,
+              authenticated: false,
+            }));
+          }
+          return;
+        }
+        const data = (await res.json()) as {
+          authenticated?: boolean;
+          username?: string;
+          ownerName?: string;
+          authMethod?: string;
+        };
+        if (!active) return;
+        if (data.authenticated) {
+          setAuthStatus((prev) => ({
+            ...prev,
+            checkingSession: false,
+            authenticated: true,
+            skippedGoogle: data.authMethod === 'direct' ? true : prev.skippedGoogle,
+            username: data.username || 'Azira',
+            ownerName: data.ownerName || 'Azira Arcia',
+            authError: null,
+          }));
+        } else {
+          setAuthStatus((prev) => ({
+            ...prev,
+            checkingSession: false,
+            authenticated: false,
+          }));
+        }
+      } catch {
+        if (active) {
+          setAuthStatus((prev) => ({
+            ...prev,
+            checkingSession: false,
+          }));
+        }
+      }
+    };
+
+    void restoreSession();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Sync optional Google Auth state without ever revoking an active durable POS session
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
       if (!user) {
-        setAuthStatus((prev) => {
-          if (prev.skippedGoogle) {
-            return { ...prev, checkingGoogle: false, googleUser: null };
-          }
-          return {
-            ...prev,
-            checkingGoogle: false,
-            checkingAppAuth: false,
-            needsSetup: false,
-            googleUser: null,
-            appToken: null,
-            username: null,
-            ownerName: 'Azira Arcia',
-          };
-        });
+        setAuthStatus((prev) => ({
+          ...prev,
+          googleUser: null,
+        }));
         return;
       }
 
       try {
         const token = await user.getIdToken();
         const email = user.email || user.displayName || 'Cuenta Google';
-        setAuthStatus((prev) => ({
-          ...prev,
-          checkingGoogle: false,
-          checkingAppAuth: true,
-          skippedGoogle: false,
-          googleUser: { email, token },
-        }));
+        setAuthStatus((prev) => {
+          if (prev.authenticated) {
+            return {
+              ...prev,
+              googleUser: { email, token },
+            };
+          }
+          return {
+            ...prev,
+            checkingAppAuth: true,
+            authError: null,
+            skippedGoogle: false,
+            googleUser: { email, token },
+          };
+        });
 
         const res = await fetch('/api/app-auth/status', {
+          credentials: 'include',
           headers: { Authorization: `Bearer ${token}` },
         });
         const data = (await res.json()) as {
-          needsSetup?: boolean;
           ownerName?: string;
+          error?: string;
         };
+
+        if (!res.ok) {
+          void signOut(auth);
+          setAuthStatus((prev) => ({
+            ...prev,
+            checkingAppAuth: false,
+            googleUser: null,
+            authError: prev.authenticated
+              ? prev.authError
+              : data.error ||
+                'Acceso denegado: la creación de nuevas cuentas está deshabilitada.',
+          }));
+          return;
+        }
 
         setAuthStatus((prev) => ({
           ...prev,
-          checkingGoogle: false,
           checkingAppAuth: false,
-          needsSetup: Boolean(data.needsSetup),
-          ownerName: data.ownerName || 'Azira Arcia',
+          authError: null,
+          ownerName: data.ownerName || prev.ownerName || 'Azira Arcia',
         }));
       } catch {
         setAuthStatus((prev) => ({
           ...prev,
-          checkingGoogle: false,
           checkingAppAuth: false,
-          appToken: null,
         }));
       }
     });
     return () => unsubscribe();
   }, []);
 
-  // Load persisted data from server once POS credentials are verified (with or without Google)
+  // Load persisted data from server once durable session is active
   useEffect(() => {
-    if ((!authStatus.googleUser && !authStatus.skippedGoogle) || !authStatus.appToken) return;
+    if (!authStatus.authenticated) return;
     let active = true;
 
     const loadStore = async () => {
       try {
-        if (!authStatus.appToken) return;
-        const headers: Record<string, string> = {
-          'X-App-Token': authStatus.appToken,
-        };
-        if (authStatus.googleUser) {
-          const freshToken = auth.currentUser
-            ? await auth.currentUser.getIdToken()
-            : authStatus.googleUser.token;
-          if (!freshToken) return;
-          headers.Authorization = `Bearer ${freshToken}`;
+        const res = await fetch('/api/store', {
+          credentials: 'include',
+        });
+        if (res.status === 401) {
+          if (!active) return;
+          setAuthStatus((prev) => ({
+            ...prev,
+            authenticated: false,
+            username: null,
+          }));
+          return;
         }
-
-        const res = await fetch('/api/store', { headers });
         if (!res.ok) {
           throw new Error('No se pudieron cargar los datos.');
         }
@@ -234,11 +300,11 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [authStatus.googleUser, authStatus.skippedGoogle, authStatus.appToken]);
+  }, [authStatus.authenticated]);
 
   // Persist changes to server whenever store updates after hydration
   useEffect(() => {
-    if ((!authStatus.googleUser && !authStatus.skippedGoogle) || !authStatus.appToken || !storeHydrated) return;
+    if (!authStatus.authenticated || !storeHydrated) return;
     const payload: PersistedAppState = {
       products,
       customers,
@@ -248,23 +314,24 @@ export default function App() {
     };
     const timer = window.setTimeout(async () => {
       try {
-        if (!authStatus.appToken) return;
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-          'X-App-Token': authStatus.appToken,
-        };
-        if (authStatus.googleUser) {
-          const freshToken = auth.currentUser
-            ? await auth.currentUser.getIdToken()
-            : authStatus.googleUser.token;
-          if (!freshToken) return;
-          headers.Authorization = `Bearer ${freshToken}`;
-        }
         const res = await fetch('/api/store', {
           method: 'PUT',
-          headers,
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
           body: JSON.stringify({ state: payload }),
         });
+        if (res.status === 401) {
+          setStoreHydrated(false);
+          setAuthStatus((prev) => ({
+            ...prev,
+            authenticated: false,
+            username: null,
+          }));
+          return;
+        }
         if (!res.ok) {
           setPrintErrorToast('No se pudieron guardar los últimos cambios.');
         }
@@ -273,7 +340,7 @@ export default function App() {
       }
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [authStatus.googleUser, authStatus.skippedGoogle, authStatus.appToken, storeHydrated, products, customers, invoices, shifts, settings]);
+  }, [authStatus.authenticated, storeHydrated, products, customers, invoices, shifts, settings]);
 
   const activeShift = useMemo(
     () => shifts.find((s) => s.status === 'abierto') || null,
@@ -290,14 +357,10 @@ export default function App() {
   }, []);
 
   const getAuthHeaders = useCallback(async (): Promise<Record<string, string>> => {
-    const freshToken = auth.currentUser
-      ? await auth.currentUser.getIdToken()
-      : authStatus.googleUser?.token || '';
-    const headers: Record<string, string> = {};
-    if (freshToken) headers.Authorization = `Bearer ${freshToken}`;
-    if (authStatus.appToken) headers['X-App-Token'] = authStatus.appToken;
-    return headers;
-  }, [authStatus.googleUser, authStatus.appToken]);
+    return {
+      'X-Requested-With': 'XMLHttpRequest',
+    };
+  }, []);
 
   const executeInvoicePrint = useCallback(
     async (invoice: Invoice) => {
@@ -695,7 +758,7 @@ export default function App() {
     queueBrowserPrint({ kind: 'invoice', invoice: testInvoice });
   };
 
-  if (authStatus.checkingGoogle) {
+  if (authStatus.checkingSession) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
         <p className="text-sm font-medium text-slate-600">Cargando sistema seguro...</p>
@@ -703,33 +766,51 @@ export default function App() {
     );
   }
 
-  if ((!authStatus.googleUser && !authStatus.skippedGoogle) || !authStatus.appToken) {
+  if (!authStatus.authenticated) {
     return (
       <MotionConfig reducedMotion="user">
         <LoginScreen
           googleUser={authStatus.googleUser}
           skippedGoogle={authStatus.skippedGoogle}
-          needsSetup={authStatus.needsSetup}
           checkingAppAuth={authStatus.checkingAppAuth}
+          authError={authStatus.authError}
+          onClearAuthError={() =>
+            setAuthStatus((prev) => ({ ...prev, authError: null }))
+          }
           onGoogleSignedIn={async ({ token, email }) => {
             setAuthStatus((prev) => ({
               ...prev,
               skippedGoogle: false,
               checkingAppAuth: true,
+              authError: null,
               googleUser: { email, token },
             }));
             try {
               const res = await fetch('/api/app-auth/status', {
+                credentials: 'include',
                 headers: { Authorization: `Bearer ${token}` },
               });
               const data = (await res.json()) as {
-                needsSetup?: boolean;
                 ownerName?: string;
+                error?: string;
               };
+              if (!res.ok) {
+                void signOut(auth);
+                setAuthStatus((prev) => ({
+                  ...prev,
+                  checkingAppAuth: false,
+                  googleUser: null,
+                  authenticated: false,
+                  authError:
+                    data.error ||
+                    'Acceso denegado: la creación de nuevas cuentas está deshabilitada.',
+                }));
+                return;
+              }
               setAuthStatus((prev) => ({
                 ...prev,
                 checkingAppAuth: false,
-                needsSetup: Boolean(data.needsSetup),
+                authError: null,
                 ownerName: data.ownerName || 'Azira Arcia',
               }));
             } catch {
@@ -744,18 +825,32 @@ export default function App() {
               ...prev,
               skippedGoogle: true,
               checkingAppAuth: true,
+              authError: null,
               googleUser: null,
             }));
             try {
-              const res = await fetch('/api/app-auth/direct-status');
+              const res = await fetch('/api/app-auth/direct-status', {
+                credentials: 'include',
+              });
               const data = (await res.json()) as {
-                needsSetup?: boolean;
                 ownerName?: string;
+                error?: string;
               };
+              if (!res.ok) {
+                setAuthStatus((prev) => ({
+                  ...prev,
+                  skippedGoogle: false,
+                  checkingAppAuth: false,
+                  authError:
+                    data.error ||
+                    'El registro de nuevas cuentas está deshabilitado.',
+                }));
+                return;
+              }
               setAuthStatus((prev) => ({
                 ...prev,
                 checkingAppAuth: false,
-                needsSetup: Boolean(data.needsSetup),
+                authError: null,
                 ownerName: data.ownerName || 'Azira Arcia',
               }));
             } catch {
@@ -769,7 +864,7 @@ export default function App() {
             setAuthStatus((prev) => ({
               ...prev,
               skippedGoogle: false,
-              needsSetup: false,
+              authError: null,
             }));
           }}
           onSwitchGoogleAccount={() => {
@@ -780,16 +875,17 @@ export default function App() {
             setAuthStatus((prev) => ({
               ...prev,
               skippedGoogle: false,
+              authError: null,
               googleUser: null,
-              appToken: null,
+              authenticated: false,
               username: null,
             }));
           }}
-          onAppAuthenticated={({ appToken, username, ownerName }) =>
+          onAppAuthenticated={({ username, ownerName }) =>
             setAuthStatus((prev) => ({
               ...prev,
-              needsSetup: false,
-              appToken,
+              authError: null,
+              authenticated: true,
               username,
               ownerName,
             }))
@@ -830,8 +926,17 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => {
+              onClick={async () => {
                 setStoreHydrated(false);
+                try {
+                  await fetch('/api/app-auth/logout', {
+                    method: 'POST',
+                    credentials: 'include',
+                    headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                  });
+                } catch {
+                  // Clear local UI state even if offline
+                }
                 if (auth.currentUser) {
                   void signOut(auth);
                 }
@@ -839,7 +944,7 @@ export default function App() {
                   ...prev,
                   skippedGoogle: false,
                   googleUser: null,
-                  appToken: null,
+                  authenticated: false,
                   username: null,
                 }));
               }}

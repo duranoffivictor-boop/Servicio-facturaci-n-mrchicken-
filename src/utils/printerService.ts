@@ -529,6 +529,7 @@ export async function getRenderRelayConfig(
 ): Promise<RenderRelayConfigResponse> {
   const res = await fetch('/api/printer-relay/config', {
     method: 'GET',
+    credentials: 'include',
     headers,
   });
   const data = (await res.json()) as RenderRelayConfigResponse & { error?: string };
@@ -543,7 +544,11 @@ export async function rotateRenderRelayKey(
 ): Promise<{ relayKey: string }> {
   const res = await fetch('/api/printer-relay/rotate', {
     method: 'POST',
-    headers,
+    credentials: 'include',
+    headers: {
+      'X-Requested-With': 'XMLHttpRequest',
+      ...headers,
+    },
   });
   const data = (await res.json()) as { relayKey?: string; error?: string };
   if (!res.ok || !data.relayKey) {
@@ -560,8 +565,10 @@ export async function sendToRenderRelay(
 ): Promise<void> {
   const res = await fetch('/api/printer-relay/enqueue', {
     method: 'POST',
+    credentials: 'include',
     headers: {
       'Content-Type': 'application/json',
+      'X-Requested-With': 'XMLHttpRequest',
       ...headers,
     },
     body: JSON.stringify({

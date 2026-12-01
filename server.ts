@@ -6,13 +6,9 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { adminAuth } from './src/lib/firebase-admin.ts';
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import {
-  findAppCredentialByUsername,
   getAppCredentialForUser,
   getFirstAppCredential,
-  upsertAppCredentialForUser,
-  type AppCredentialRecord,
 } from './src/db/credentials.ts';
-import { getOrCreateUser } from './src/db/users.ts';
 import {
   getPosStateForUser,
   savePosStateForUser,
@@ -23,6 +19,11 @@ import {
   getOrCreateRelayKey,
   rotateRelayKey,
 } from './src/db/printerRelays.ts';
+import {
+  createAuthSession,
+  deleteAuthSession,
+  findValidAuthSession,
+} from './src/db/sessions.ts';
 
 interface RelayPrintJob {
   id: string;
@@ -70,20 +71,9 @@ const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
 const ROOT_DIR = process.cwd();
 const LEGACY_DATA_DIR = path.resolve(ROOT_DIR, 'server-data');
-const LEGACY_AUTH_FILE = path.resolve(LEGACY_DATA_DIR, 'auth.json');
 const LEGACY_DB_FILE = path.resolve(LEGACY_DATA_DIR, 'db.json');
-
-// Ephemeral HMAC key fallback if SESSION_SECRET is not defined in environment
-const SESSION_SECRET =
-  process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
-    ? process.env.SESSION_SECRET
-    : crypto.randomBytes(32).toString('hex');
-
-interface LegacyAdminRecord {
-  username: string;
-  salt: string;
-  hash: string;
-}
+const SESSION_COOKIE_NAME = 'vd_pos_session';
+const SESSION_MAX_AGE_SECONDS = 365 * 24 * 60 * 60; // 365 days durable session
 
 interface LoginAttemptState {
   failures: number;
@@ -100,23 +90,6 @@ function ensureSafeLegacyPath(targetPath: string): string {
   return resolved;
 }
 
-function readLegacyAdminRecord(): LegacyAdminRecord | null {
-  try {
-    const safePath = ensureSafeLegacyPath(LEGACY_AUTH_FILE);
-    if (!fs.existsSync(safePath)) return null;
-    const raw = fs.readFileSync(safePath, 'utf-8');
-    const parsed = JSON.parse(raw) as Partial<LegacyAdminRecord>;
-    if (!parsed.username || !parsed.salt || !parsed.hash) return null;
-    return {
-      username: String(parsed.username),
-      salt: String(parsed.salt),
-      hash: String(parsed.hash),
-    };
-  } catch {
-    return null;
-  }
-}
-
 function readLegacyDbStateOnce(): Partial<PersistedPosState> | null {
   try {
     const safePath = ensureSafeLegacyPath(LEGACY_DB_FILE);
@@ -127,12 +100,6 @@ function readLegacyDbStateOnce(): Partial<PersistedPosState> | null {
   } catch {
     return null;
   }
-}
-
-function hashPassword(password: string, saltHex?: string): { salt: string; hash: string } {
-  const salt = saltHex || crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return { salt, hash: derived };
 }
 
 function verifyPassword(password: string, salt: string, expectedHashHex: string): boolean {
@@ -148,84 +115,92 @@ function constantTimeStringEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function signAppUnlockToken(uid: string, username: string): string {
-  const payload = {
-    uid,
-    sub: username,
-    owner: 'Azira Arcia',
-    iat: Date.now(),
-    exp: Date.now() + 12 * 60 * 60 * 1000, // 12 hours
-  };
-  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64url');
-  const sig = crypto
-    .createHmac('sha256', SESSION_SECRET)
-    .update(payloadB64)
-    .digest('base64url');
-  return `${payloadB64}.${sig}`;
-}
-
-function verifyAppUnlockTokenPayload(
-  token: string
-): { uid: string; sub: string; owner: string } | null {
-  const parts = token.split('.');
-  if (parts.length !== 2) return null;
-  const [payloadB64, sigB64] = parts;
-  const expectedSig = crypto
-    .createHmac('sha256', SESSION_SECRET)
-    .update(payloadB64)
-    .digest('base64url');
-
-  const sigBuf = Buffer.from(sigB64);
-  const expBuf = Buffer.from(expectedSig);
-  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-    return null;
+function parseCookies(req: Request): Record<string, string> {
+  const header = req.headers.cookie;
+  if (!header) return {};
+  const parsed: Record<string, string> = {};
+  for (const part of header.split(';')) {
+    const eqIndex = part.indexOf('=');
+    if (eqIndex <= 0) continue;
+    const key = part.slice(0, eqIndex).trim();
+    const rawVal = part.slice(eqIndex + 1).trim();
+    if (!key) continue;
+    try {
+      parsed[key] = decodeURIComponent(rawVal);
+    } catch {
+      parsed[key] = rawVal;
+    }
   }
+  return parsed;
+}
 
-  try {
-    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf-8')) as {
-      uid: string;
-      sub: string;
-      owner: string;
-      exp: number;
-    };
-    if (!parsed.exp || Date.now() > parsed.exp || !parsed.uid || !parsed.sub) return null;
-    return { uid: parsed.uid, sub: parsed.sub, owner: parsed.owner || 'Azira Arcia' };
-  } catch {
-    return null;
+function isHttpsRequest(req: Request): boolean {
+  const forwardedProto =
+    typeof req.headers['x-forwarded-proto'] === 'string'
+      ? req.headers['x-forwarded-proto'].split(',')[0].trim().toLowerCase()
+      : '';
+  return req.secure || forwardedProto === 'https';
+}
+
+function buildCookieAttributes(req: Request, maxAgeSeconds: number): string {
+  const base = [`Path=/`, `Max-Age=${maxAgeSeconds}`, `HttpOnly`];
+  if (isHttpsRequest(req)) {
+    base.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    base.push('SameSite=Lax');
   }
+  return base.join('; ');
 }
 
-function verifyAppUnlockToken(
-  token: string,
-  expectedUid: string
-): { sub: string; owner: string } | null {
-  const payload = verifyAppUnlockTokenPayload(token);
-  if (!payload || payload.uid !== expectedUid) return null;
-  return { sub: payload.sub, owner: payload.owner };
+function setSessionCookie(req: Request, res: Response, rawToken: string): void {
+  res.setHeader(
+    'Set-Cookie',
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}; ${buildCookieAttributes(
+      req,
+      SESSION_MAX_AGE_SECONDS
+    )}`
+  );
 }
 
-async function resolveOrMigrateCredential(uid: string): Promise<AppCredentialRecord | null> {
-  const existing = await getAppCredentialForUser(uid);
-  if (existing) return existing;
-
-  const legacy = readLegacyAdminRecord();
-  if (!legacy) return null;
-
-  return upsertAppCredentialForUser(uid, legacy.username, legacy.salt, legacy.hash);
+function clearSessionCookie(req: Request, res: Response): void {
+  res.setHeader(
+    'Set-Cookie',
+    `${SESSION_COOKIE_NAME}=; ${buildCookieAttributes(req, 0)}`
+  );
 }
 
-const LOCAL_OWNER_UID = 'pos-owner-local';
-const LOCAL_OWNER_EMAIL = 'local@victorduran.pos';
+function extractSessionToken(req: Request): { token: string; fromCookie: boolean } {
+  const cookies = parseCookies(req);
+  const cookieToken = cookies[SESSION_COOKIE_NAME]?.trim() || '';
+  if (cookieToken) {
+    return { token: cookieToken, fromCookie: true };
+  }
+  const rawHeader = req.headers['x-app-token'];
+  const headerToken = typeof rawHeader === 'string' ? rawHeader.trim() : '';
+  return { token: headerToken, fromCookie: false };
+}
 
-async function resolveOrMigrateFirstCredential(): Promise<AppCredentialRecord | null> {
-  const existing = await getFirstAppCredential();
-  if (existing) return existing;
-
-  const legacy = readLegacyAdminRecord();
-  if (!legacy) return null;
-
-  await getOrCreateUser(LOCAL_OWNER_UID, LOCAL_OWNER_EMAIL);
-  return upsertAppCredentialForUser(LOCAL_OWNER_UID, legacy.username, legacy.salt, legacy.hash);
+function verifyCookieCsrf(req: Request): boolean {
+  const xRequestedWith = req.headers['x-requested-with'];
+  if (typeof xRequestedWith === 'string' && xRequestedWith.toLowerCase() === 'xmlhttprequest') {
+    return true;
+  }
+  if (typeof req.headers['x-app-token'] === 'string' && req.headers['x-app-token'].trim()) {
+    return true;
+  }
+  const origin = req.headers.origin;
+  const host =
+    (typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0].trim()
+      : '') || req.headers.host;
+  if (typeof origin === 'string' && host) {
+    try {
+      return new URL(origin).host === host;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 interface PosSessionRequest extends Request {
@@ -238,27 +213,43 @@ async function requirePosSession(
   res: Response,
   next: NextFunction
 ): Promise<void> {
-  const rawHeader = req.headers['x-app-token'];
-  const appToken = typeof rawHeader === 'string' ? rawHeader.trim() : '';
-  if (!appToken) {
-    res.status(401).json({ error: 'Se requiere verificar usuario y contraseña del sistema.' });
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase())) {
+    if (!verifyCookieCsrf(req)) {
+      res.status(403).json({ error: 'Solicitud bloqueada por validación de origen.' });
+      return;
+    }
+  }
+
+  const { token, fromCookie } = extractSessionToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Se requiere iniciar sesión en el sistema.' });
     return;
   }
 
-  const appSession = verifyAppUnlockTokenPayload(appToken);
-  if (!appSession) {
-    res.status(401).json({ error: 'Tu sesión expiró. Inicia sesión nuevamente.' });
+  let activeSession;
+  try {
+    activeSession = await findValidAuthSession(token);
+  } catch {
+    res.status(500).json({ error: 'No se pudo validar la sesión guardada.' });
     return;
   }
 
-  // If a Google Firebase token is also supplied, enforce that both tokens belong to the same user
+  if (!activeSession) {
+    if (fromCookie) {
+      clearSessionCookie(req, res);
+    }
+    res.status(401).json({ error: 'Tu sesión expiró o fue cerrada. Inicia sesión nuevamente.' });
+    return;
+  }
+
+  // If a Google Firebase token is also supplied, enforce that both belong to the authorized user
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     const firebaseToken = authHeader.slice(7).trim();
     if (firebaseToken) {
       try {
         const decoded = await adminAuth.verifyIdToken(firebaseToken);
-        if (decoded.uid !== appSession.uid) {
+        if (decoded.uid !== activeSession.userUid) {
           res.status(401).json({ error: 'La cuenta de Google no coincide con la sesión activa.' });
           return;
         }
@@ -269,8 +260,12 @@ async function requirePosSession(
     }
   }
 
-  req.posUid = appSession.uid;
-  req.appSession = appSession;
+  req.posUid = activeSession.userUid;
+  req.appSession = {
+    uid: activeSession.userUid,
+    sub: activeSession.username,
+    owner: activeSession.ownerName,
+  };
   next();
 }
 
@@ -284,6 +279,51 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  // Check durable session cookie on page load / refresh
+  app.get('/api/app-auth/session', async (req: Request, res: Response) => {
+    const { token, fromCookie } = extractSessionToken(req);
+    if (!token) {
+      res.json({ authenticated: false });
+      return;
+    }
+
+    try {
+      const session = await findValidAuthSession(token);
+      if (!session) {
+        if (fromCookie) {
+          clearSessionCookie(req, res);
+        }
+        res.json({ authenticated: false });
+        return;
+      }
+
+      res.json({
+        authenticated: true,
+        username: session.username,
+        ownerName: session.ownerName,
+        authMethod: session.authMethod,
+      });
+    } catch (error) {
+      console.error('Failed to validate durable session:', error);
+      res.status(500).json({ error: 'No se pudo verificar la sesión actual.' });
+    }
+  });
+
+  // Explicit logout revokes DB session and clears HttpOnly cookie
+  app.post('/api/app-auth/logout', async (req: Request, res: Response) => {
+    if (!verifyCookieCsrf(req)) {
+      res.status(403).json({ error: 'Solicitud de cierre de sesión rechazada.' });
+      return;
+    }
+
+    const { token } = extractSessionToken(req);
+    if (token) {
+      await deleteAuthSession(token);
+    }
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
+  });
+
   // Secondary POS credential status (Step 2 after Google Sign-In)
   app.get('/api/app-auth/status', requireAuth, async (req: AuthRequest, res: Response) => {
     const uid = req.user?.uid;
@@ -293,18 +333,24 @@ async function startServer() {
     }
 
     try {
-      const stored = await resolveOrMigrateCredential(uid);
-      const needsSetup = !stored;
+      const stored = await getAppCredentialForUser(uid);
+      if (!stored) {
+        res.status(403).json({
+          error: 'El registro de nuevas cuentas está deshabilitado.',
+        });
+        return;
+      }
 
-      const rawHeader = req.headers['x-app-token'];
-      const appToken = typeof rawHeader === 'string' ? rawHeader.trim() : '';
-      const session = appToken ? verifyAppUnlockToken(appToken, uid) : null;
+      const { token } = extractSessionToken(req);
+      const session = token ? await findValidAuthSession(token) : null;
+      const matched = session && session.userUid === uid ? session : null;
 
       res.json({
-        needsSetup,
-        unlocked: Boolean(session),
-        username: session?.sub || null,
-        ownerName: session?.owner || 'Azira Arcia',
+        needsSetup: false,
+        registrationDisabled: true,
+        unlocked: Boolean(matched),
+        username: matched?.username || null,
+        ownerName: matched?.ownerName || 'Azira Arcia',
       });
     } catch (error) {
       console.error('Failed to check app auth status:', error);
@@ -312,47 +358,11 @@ async function startServer() {
     }
   });
 
-  // One-time setup if the user had no previous credentials yet
-  app.post('/api/app-auth/setup', requireAuth, async (req: AuthRequest, res: Response) => {
-    const uid = req.user?.uid;
-    if (!uid) {
-      res.status(401).json({ error: 'Usuario no autenticado' });
-      return;
-    }
-
-    try {
-      const existing = await resolveOrMigrateCredential(uid);
-      if (existing) {
-        res.status(409).json({ error: 'La cuenta de acceso ya fue configurada.' });
-        return;
-      }
-
-      const body = req.body as { username?: unknown; password?: unknown };
-      const username = typeof body.username === 'string' ? body.username.trim() : '';
-      const password = typeof body.password === 'string' ? body.password : '';
-
-      if (username.length < 3 || username.length > 40) {
-        res.status(400).json({ error: 'El usuario debe tener entre 3 y 40 caracteres.' });
-        return;
-      }
-      if (password.length < 6 || password.length > 100) {
-        res.status(400).json({ error: 'La contraseña debe tener al menos 6 caracteres.' });
-        return;
-      }
-
-      const { salt, hash } = hashPassword(password);
-      await upsertAppCredentialForUser(uid, username, salt, hash);
-
-      const appToken = signAppUnlockToken(uid, username);
-      res.status(201).json({
-        appToken,
-        username,
-        ownerName: 'Azira Arcia',
-      });
-    } catch (error) {
-      console.error('Failed to set up app credentials:', error);
-      res.status(500).json({ error: 'No se pudo guardar el usuario y contraseña.' });
-    }
+  // Disabled: no new accounts or credentials may be registered
+  app.post('/api/app-auth/setup', (_req: Request, res: Response) => {
+    res.status(403).json({
+      error: 'El registro de nuevas cuentas está deshabilitado. Solo el usuario autorizado tiene acceso.',
+    });
   });
 
   // Verify username and password after Google Sign-In
@@ -384,9 +394,11 @@ async function startServer() {
     }
 
     try {
-      const stored = await resolveOrMigrateCredential(uid);
+      const stored = await getAppCredentialForUser(uid);
       if (!stored) {
-        res.status(409).json({ error: 'Debes registrar tu usuario y contraseña primero.' });
+        res.status(403).json({
+          error: 'El registro de nuevas cuentas está deshabilitado.',
+        });
         return;
       }
       const userMatch = constantTimeStringEqual(
@@ -408,9 +420,10 @@ async function startServer() {
       }
 
       loginAttempts.delete(attemptKey);
-      const appToken = signAppUnlockToken(uid, stored.username);
+      const { rawToken } = await createAuthSession(uid, stored.username, 'Azira Arcia', 'google');
+      setSessionCookie(req, res, rawToken);
       res.json({
-        appToken,
+        ok: true,
         username: stored.username,
         ownerName: 'Azira Arcia',
       });
@@ -423,18 +436,23 @@ async function startServer() {
   // Direct POS credential status (when user skips Google Sign-In)
   app.get('/api/app-auth/direct-status', async (req: Request, res: Response) => {
     try {
-      const stored = await resolveOrMigrateFirstCredential();
-      const needsSetup = !stored;
+      const configured = await getFirstAppCredential();
+      if (!configured) {
+        res.status(403).json({
+          error: 'No hay un usuario configurado y el registro de nuevas cuentas está deshabilitado.',
+        });
+        return;
+      }
 
-      const rawHeader = req.headers['x-app-token'];
-      const appToken = typeof rawHeader === 'string' ? rawHeader.trim() : '';
-      const session = appToken ? verifyAppUnlockTokenPayload(appToken) : null;
+      const { token } = extractSessionToken(req);
+      const session = token ? await findValidAuthSession(token) : null;
 
       res.json({
-        needsSetup,
+        needsSetup: false,
+        registrationDisabled: true,
         unlocked: Boolean(session),
-        username: session?.sub || null,
-        ownerName: session?.owner || 'Azira Arcia',
+        username: session?.username || null,
+        ownerName: session?.ownerName || 'Azira Arcia',
       });
     } catch (error) {
       console.error('Failed to check direct app auth status:', error);
@@ -442,45 +460,14 @@ async function startServer() {
     }
   });
 
-  // One-time direct setup when skipping Google Sign-In
-  app.post('/api/app-auth/direct-setup', async (req: Request, res: Response) => {
-    try {
-      const existing = await resolveOrMigrateFirstCredential();
-      if (existing) {
-        res.status(409).json({ error: 'La cuenta de acceso ya fue configurada.' });
-        return;
-      }
-
-      const body = req.body as { username?: unknown; password?: unknown };
-      const username = typeof body.username === 'string' ? body.username.trim() : '';
-      const password = typeof body.password === 'string' ? body.password : '';
-
-      if (username.length < 3 || username.length > 40) {
-        res.status(400).json({ error: 'El usuario debe tener entre 3 y 40 caracteres.' });
-        return;
-      }
-      if (password.length < 6 || password.length > 100) {
-        res.status(400).json({ error: 'La contraseña debe tener al menos 6 caracteres.' });
-        return;
-      }
-
-      await getOrCreateUser(LOCAL_OWNER_UID, LOCAL_OWNER_EMAIL);
-      const { salt, hash } = hashPassword(password);
-      await upsertAppCredentialForUser(LOCAL_OWNER_UID, username, salt, hash);
-
-      const appToken = signAppUnlockToken(LOCAL_OWNER_UID, username);
-      res.status(201).json({
-        appToken,
-        username,
-        ownerName: 'Azira Arcia',
-      });
-    } catch (error) {
-      console.error('Failed to set up direct app credentials:', error);
-      res.status(500).json({ error: 'No se pudo guardar el usuario y contraseña.' });
-    }
+  // Disabled: no new accounts or credentials may be registered
+  app.post('/api/app-auth/direct-setup', (_req: Request, res: Response) => {
+    res.status(403).json({
+      error: 'El registro de nuevas cuentas está deshabilitado. Solo el usuario autorizado tiene acceso.',
+    });
   });
 
-  // Direct login with username and password (skipping Google Sign-In)
+  // Direct login exclusively for the already-configured user (skipping Google Sign-In)
   app.post('/api/app-auth/direct-login', async (req: Request, res: Response) => {
     const attemptKey = `direct:${req.ip || 'unknown'}`;
     const now = Date.now();
@@ -503,36 +490,20 @@ async function startServer() {
     }
 
     try {
-      let valid = false;
-      let targetUid = LOCAL_OWNER_UID;
-      let resolvedUsername = username;
-
-      let stored = await findAppCredentialByUsername(username);
-      if (!stored) {
-        const anyStored = await resolveOrMigrateFirstCredential();
-        if (!anyStored) {
-          res.status(409).json({ error: 'Debes registrar tu usuario y contraseña primero.' });
-          return;
-        }
-        if (
-          constantTimeStringEqual(username.toLowerCase(), anyStored.username.toLowerCase())
-        ) {
-          stored = anyStored;
-        }
+      const configured = await getFirstAppCredential();
+      if (!configured) {
+        res.status(403).json({
+          error: 'El registro de nuevas cuentas está deshabilitado.',
+        });
+        return;
       }
 
-      if (stored) {
-        const userMatch = constantTimeStringEqual(
-          username.toLowerCase(),
-          stored.username.toLowerCase()
-        );
-        const passMatch = verifyPassword(password, stored.salt, stored.hash);
-        valid = userMatch && passMatch;
-        if (valid) {
-          targetUid = stored.userUid;
-          resolvedUsername = stored.username;
-        }
-      }
+      const userMatch = constantTimeStringEqual(
+        username.toLowerCase(),
+        configured.username.toLowerCase()
+      );
+      const passMatch = verifyPassword(password, configured.salt, configured.hash);
+      const valid = userMatch && passMatch;
 
       if (!valid) {
         const currentFailures = (attempt?.failures || 0) + 1;
@@ -546,10 +517,16 @@ async function startServer() {
       }
 
       loginAttempts.delete(attemptKey);
-      const appToken = signAppUnlockToken(targetUid, resolvedUsername);
+      const { rawToken } = await createAuthSession(
+        configured.userUid,
+        configured.username,
+        'Azira Arcia',
+        'direct'
+      );
+      setSessionCookie(req, res, rawToken);
       res.json({
-        appToken,
-        username: resolvedUsername,
+        ok: true,
+        username: configured.username,
         ownerName: 'Azira Arcia',
       });
     } catch (error) {

@@ -29,6 +29,17 @@ CREATE TABLE IF NOT EXISTS "app_credentials" (
   "created_at" timestamp DEFAULT now() NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS "auth_sessions" (
+  "id" serial PRIMARY KEY NOT NULL,
+  "token_hash" text NOT NULL UNIQUE,
+  "user_uid" text NOT NULL REFERENCES "users"("uid") ON DELETE CASCADE,
+  "username" text NOT NULL,
+  "owner_name" text DEFAULT 'Azira Arcia' NOT NULL,
+  "auth_method" text DEFAULT 'direct' NOT NULL,
+  "created_at" timestamp DEFAULT now() NOT NULL,
+  "expires_at" timestamp NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS "printer_relays" (
   "id" serial PRIMARY KEY NOT NULL,
   "user_uid" text NOT NULL UNIQUE REFERENCES "users"("uid") ON DELETE CASCADE,

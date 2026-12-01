@@ -36,6 +36,19 @@ export const appCredentials = pgTable('app_credentials', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
+export const authSessions = pgTable('auth_sessions', {
+  id: serial('id').primaryKey(),
+  tokenHash: text('token_hash').notNull().unique(),
+  userUid: text('user_uid')
+    .notNull()
+    .references(() => users.uid, { onDelete: 'cascade' }),
+  username: text('username').notNull(),
+  ownerName: text('owner_name').notNull().default('Azira Arcia'),
+  authMethod: text('auth_method').notNull().default('direct'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  expiresAt: timestamp('expires_at').notNull(),
+});
+
 export const printerRelays = pgTable('printer_relays', {
   id: serial('id').primaryKey(),
   userUid: text('user_uid')
@@ -182,11 +195,19 @@ export const usersRelations = relations(users, ({ one, many }) => ({
   customers: many(customers),
   invoices: many(invoices),
   shifts: many(shifts),
+  authSessions: many(authSessions),
 }));
 
 export const appCredentialsRelations = relations(appCredentials, ({ one }) => ({
   user: one(users, {
     fields: [appCredentials.userUid],
+    references: [users.uid],
+  }),
+}));
+
+export const authSessionsRelations = relations(authSessions, ({ one }) => ({
+  user: one(users, {
+    fields: [authSessions.userUid],
     references: [users.uid],
   }),
 }));

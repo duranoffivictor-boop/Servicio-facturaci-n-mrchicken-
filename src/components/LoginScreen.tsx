@@ -7,14 +7,14 @@ import { auth, googleAuthProvider } from '../lib/firebase';
 interface LoginScreenProps {
   googleUser: { email: string; token: string } | null;
   skippedGoogle: boolean;
-  needsSetup: boolean;
   checkingAppAuth: boolean;
+  authError: string | null;
+  onClearAuthError: () => void;
   onGoogleSignedIn: (payload: { token: string; email: string }) => void;
   onSkipGoogle: () => void;
   onUseGoogle: () => void;
   onSwitchGoogleAccount: () => void;
   onAppAuthenticated: (payload: {
-    appToken: string;
     username: string;
     ownerName: string;
   }) => void;
@@ -23,8 +23,9 @@ interface LoginScreenProps {
 export const LoginScreen: React.FC<LoginScreenProps> = ({
   googleUser,
   skippedGoogle,
-  needsSetup,
   checkingAppAuth,
+  authError,
+  onClearAuthError,
   onGoogleSignedIn,
   onSkipGoogle,
   onUseGoogle,
@@ -33,13 +34,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 }) => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
+  const visibleError = error || authError;
+
   const handleGoogleSignIn = async () => {
     setError(null);
+    onClearAuthError();
     setLoading(true);
     try {
       const result = await signInWithPopup(auth, googleAuthProvider);
@@ -70,49 +73,44 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     e.preventDefault();
     if (!googleUser && !skippedGoogle) return;
     setError(null);
-
-    if (needsSetup && password !== confirmPassword) {
-      setError('Las contraseñas no coinciden.');
-      return;
-    }
+    onClearAuthError();
 
     setLoading(true);
     try {
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
+        'X-Requested-With': 'XMLHttpRequest',
       };
 
-      let endpoint = '';
+      let endpoint = '/api/app-auth/direct-login';
       if (googleUser) {
         const freshToken = auth.currentUser
           ? await auth.currentUser.getIdToken()
           : googleUser.token;
         headers.Authorization = `Bearer ${freshToken}`;
-        endpoint = needsSetup ? '/api/app-auth/setup' : '/api/app-auth/login';
-      } else {
-        endpoint = needsSetup ? '/api/app-auth/direct-setup' : '/api/app-auth/direct-login';
+        endpoint = '/api/app-auth/login';
       }
 
       const res = await fetch(endpoint, {
         method: 'POST',
+        credentials: 'include',
         headers,
         body: JSON.stringify({ username: username.trim(), password }),
       });
 
       const data = (await res.json()) as {
-        appToken?: string;
+        ok?: boolean;
         username?: string;
         ownerName?: string;
         error?: string;
       };
 
-      if (!res.ok || !data.appToken) {
+      if (!res.ok || !data.ok) {
         setError(data.error || 'Usuario o contraseña incorrectos.');
         return;
       }
 
       onAppAuthenticated({
-        appToken: data.appToken,
         username: data.username || username.trim(),
         ownerName: data.ownerName || 'Azira Arcia',
       });
@@ -161,12 +159,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               Inicia sesión con tu cuenta de Google o salta este paso para entrar directamente con tu usuario y contraseña del sistema.
             </p>
 
-            {error && (
+            {visibleError && (
               <p
                 role="alert"
                 className="text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-300 rounded-lg px-3.5 py-2.5"
               >
-                {error}
+                {visibleError}
               </p>
             )}
 
@@ -207,6 +205,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               type="button"
               onClick={() => {
                 setError(null);
+                onClearAuthError();
                 onSkipGoogle();
               }}
               disabled={loading}
@@ -232,8 +231,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   type="button"
                   onClick={() => {
                     setError(null);
+                    onClearAuthError();
                     setPassword('');
-                    setConfirmPassword('');
                     onSwitchGoogleAccount();
                   }}
                   className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-emerald-400 bg-white text-emerald-950 hover:bg-emerald-100 font-semibold"
@@ -252,8 +251,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                   type="button"
                   onClick={() => {
                     setError(null);
+                    onClearAuthError();
                     setPassword('');
-                    setConfirmPassword('');
                     onUseGoogle();
                   }}
                   className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-400 bg-white text-slate-950 hover:bg-slate-50 font-semibold"
@@ -263,18 +262,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               </div>
             )}
 
-            {needsSetup ? (
-              <div className="p-3.5 bg-sky-50 border border-sky-300 rounded-lg text-xs text-sky-950 leading-relaxed">
-                <p className="font-bold">Confirma tu usuario y contraseña</p>
-                <p className="mt-0.5">
-                  Registra el usuario y contraseña que usarás para entrar al punto de venta después de iniciar sesión con Google.
-                </p>
-              </div>
-            ) : (
-              <p className="text-sm text-slate-800 font-medium">
-                Ahora ingresa tu usuario y contraseña para acceder a caja, catálogo y reportes.
-              </p>
-            )}
+            <p className="text-sm text-slate-800 font-medium">
+              Ingresa el usuario y contraseña autorizados para acceder a caja, catálogo y reportes.
+            </p>
 
             <label className="block">
               <span className="text-xs font-bold text-slate-900 tracking-wide">Usuario</span>
@@ -299,7 +289,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                 <input
                   type={showPassword ? 'text' : 'password'}
                   required
-                  autoComplete={needsSetup ? 'new-password' : 'current-password'}
+                  autoComplete="current-password"
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••"
@@ -316,30 +306,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               </div>
             </label>
 
-            {needsSetup && (
-              <label className="block">
-                <span className="text-xs font-bold text-slate-900 tracking-wide">Confirmar contraseña</span>
-                <div className="relative mt-1.5">
-                  <Lock className="w-4 h-4 text-slate-600 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    type={showPassword ? 'text' : 'password'}
-                    required
-                    autoComplete="new-password"
-                    value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
-                    placeholder="••••••••"
-                    className="w-full pl-10 pr-3.5 py-2.5 text-sm bg-slate-50 border border-slate-300 rounded-lg text-slate-950 placeholder:text-slate-500 focus:outline-none focus:bg-white focus:border-rose-600 focus:ring-1 focus:ring-rose-600"
-                  />
-                </div>
-              </label>
-            )}
-
-            {error && (
+            {visibleError && (
               <p
                 role="alert"
                 className="text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-300 rounded-lg px-3.5 py-2.5"
               >
-                {error}
+                {visibleError}
               </p>
             )}
 
@@ -348,11 +320,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               disabled={loading}
               className="w-full py-3 px-4 text-sm font-bold text-white bg-rose-600 border border-rose-800 hover:bg-rose-700 disabled:opacity-60 rounded-lg transition-colors"
             >
-              {loading
-                ? 'Verificando...'
-                : needsSetup
-                ? 'Registrar Acceso y Entrar'
-                : 'Entrar al Sistema'}
+              {loading ? 'Verificando...' : 'Entrar al Sistema'}
             </button>
           </form>
         )}
