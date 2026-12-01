@@ -1,4 +1,13 @@
-import { BusinessSettings, Customer, Product } from '../types/pos';
+import { BusinessSettings, CategoryInventoryRecord, Customer, Product } from '../types/pos';
+
+export function createDefaultInventory(): CategoryInventoryRecord[] {
+  const now = new Date().toISOString();
+  return [
+    { category: 'candy', initialStock: 0, soldUnits: 0, currentStock: 0, updatedAt: now },
+    { category: 'popsicle', initialStock: 0, soldUnits: 0, currentStock: 0, updatedAt: now },
+    { category: 'postres', initialStock: 0, soldUnits: 0, currentStock: 0, updatedAt: now },
+  ];
+}
 
 export const DEFAULT_SETTINGS: BusinessSettings = {
   businessName: 'Victor Duran Work system',

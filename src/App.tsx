@@ -4,6 +4,7 @@ import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { LogOut, Printer, X } from 'lucide-react';
 import { auth } from './lib/firebase';
 import { CatalogManager } from './components/CatalogManager';
+import { InventoryManager } from './components/InventoryManager';
 import { InvoiceHistory } from './components/InvoiceHistory';
 import { LoginScreen } from './components/LoginScreen';
 import { PosTerminal } from './components/PosTerminal';
@@ -12,22 +13,31 @@ import { ReceiptPreview } from './components/ReceiptPreview';
 import { ShiftModal } from './components/ShiftModal';
 import { TopBar } from './components/TopBar';
 import { WeeklyDashboard } from './components/WeeklyDashboard';
-import { DEFAULT_CUSTOMERS, DEFAULT_SETTINGS, INITIAL_PRODUCTS } from './data/initialData';
+import {
+  createDefaultInventory,
+  DEFAULT_CUSTOMERS,
+  DEFAULT_SETTINGS,
+  INITIAL_PRODUCTS,
+} from './data/initialData';
 import {
   ActiveTab,
   BusinessSettings,
   CartItem,
+  CategoryInventoryRecord,
   ConnectedHardwarePrinter,
   Customer,
   Invoice,
   PaymentMethod,
   Product,
+  ProductCategory,
   ShiftRecord,
 } from './types/pos';
 import {
   formatCurrency,
   formatDateTime,
   getInvoiceOwnerLabel,
+  INVENTORY_CATEGORIES,
+  normalizeProductCategory,
   padFolio,
   PAYMENT_METHOD_LABELS,
 } from './utils/formatters';
@@ -54,6 +64,7 @@ interface PersistedAppState {
   invoices: Invoice[];
   shifts: ShiftRecord[];
   settings: BusinessSettings;
+  inventory: CategoryInventoryRecord[];
 }
 
 export default function App() {
@@ -84,6 +95,7 @@ export default function App() {
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [shifts, setShifts] = useState<ShiftRecord[]>([]);
   const [settings, setSettings] = useState<BusinessSettings>(DEFAULT_SETTINGS);
+  const [inventory, setInventory] = useState<CategoryInventoryRecord[]>(createDefaultInventory);
   const [storeHydrated, setStoreHydrated] = useState(false);
 
   const [lastIssuedInvoice, setLastIssuedInvoice] = useState<Invoice | null>(null);
@@ -288,6 +300,36 @@ export default function App() {
             }
             setSettings(normalizedSettings);
           }
+          if (Array.isArray(s.inventory) && s.inventory.length > 0) {
+            const byCat = new Map<ProductCategory, CategoryInventoryRecord>();
+            for (const rec of s.inventory) {
+              const cat = normalizeProductCategory(rec.category);
+              const initialStock = Math.max(0, Number(rec.initialStock) || 0);
+              const soldUnits = Math.max(0, Number(rec.soldUnits) || 0);
+              byCat.set(cat, {
+                category: cat,
+                initialStock,
+                soldUnits,
+                currentStock: initialStock - soldUnits,
+                updatedAt: rec.updatedAt || new Date().toISOString(),
+              });
+            }
+            setInventory(
+              INVENTORY_CATEGORIES.map((cat) => {
+                const found = byCat.get(cat);
+                if (found) return found;
+                return {
+                  category: cat,
+                  initialStock: 0,
+                  soldUnits: 0,
+                  currentStock: 0,
+                  updatedAt: new Date().toISOString(),
+                };
+              })
+            );
+          } else {
+            setInventory(createDefaultInventory());
+          }
         }
         setStoreHydrated(true);
       } catch {
@@ -302,21 +344,14 @@ export default function App() {
     };
   }, [authStatus.authenticated]);
 
-  // Persist changes to server whenever store updates after hydration
-  useEffect(() => {
-    if (!authStatus.authenticated || !storeHydrated) return;
-    const payload: PersistedAppState = {
-      products,
-      customers,
-      invoices,
-      shifts,
-      settings,
-    };
-    const timer = window.setTimeout(async () => {
+  const persistStoreNow = useCallback(
+    async (payload: PersistedAppState) => {
+      if (!authStatus.authenticated || !storeHydrated) return;
       try {
         const res = await fetch('/api/store', {
           method: 'PUT',
           credentials: 'include',
+          keepalive: true,
           headers: {
             'Content-Type': 'application/json',
             'X-Requested-With': 'XMLHttpRequest',
@@ -338,9 +373,36 @@ export default function App() {
       } catch {
         setPrintErrorToast('Error de red al guardar los cambios.');
       }
+    },
+    [authStatus.authenticated, storeHydrated]
+  );
+
+  // Persist changes to server whenever store updates after hydration
+  useEffect(() => {
+    if (!authStatus.authenticated || !storeHydrated) return;
+    const payload: PersistedAppState = {
+      products,
+      customers,
+      invoices,
+      shifts,
+      settings,
+      inventory,
+    };
+    const timer = window.setTimeout(() => {
+      void persistStoreNow(payload);
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [authStatus.authenticated, storeHydrated, products, customers, invoices, shifts, settings]);
+  }, [
+    authStatus.authenticated,
+    storeHydrated,
+    products,
+    customers,
+    invoices,
+    shifts,
+    settings,
+    inventory,
+    persistStoreNow,
+  ]);
 
   const activeShift = useMemo(
     () => shifts.find((s) => s.status === 'abierto') || null,
@@ -517,9 +579,48 @@ export default function App() {
       printedVia: settings.printerMode,
     };
 
-    setInvoices((prev) => [newInvoice, ...prev]);
-    setSettings((prev) => ({ ...prev, nextFolioNumber: prev.nextFolioNumber + 1 }));
+    const nextInvoices = [newInvoice, ...invoices];
+    const nextSettings: BusinessSettings = {
+      ...settings,
+      nextFolioNumber: settings.nextFolioNumber + 1,
+    };
+
+    // Automatic silent category stock deduction on billing (no popups or interruptions)
+    const soldDeltas: Record<ProductCategory, number> = {
+      candy: 0,
+      popsicle: 0,
+      postres: 0,
+    };
+    for (const item of snapshotItems) {
+      const cat = normalizeProductCategory(item.category);
+      soldDeltas[cat] += Math.max(0, Number(item.quantity) || 0);
+    }
+    const updatedTimestamp = new Date().toISOString();
+    const nextInventory = inventory.map((rec) => {
+      const delta = soldDeltas[rec.category] || 0;
+      if (delta === 0) return rec;
+      const nextSold = rec.soldUnits + delta;
+      return {
+        ...rec,
+        soldUnits: nextSold,
+        currentStock: rec.initialStock - nextSold,
+        updatedAt: updatedTimestamp,
+      };
+    });
+
+    setInvoices(nextInvoices);
+    setSettings(nextSettings);
+    setInventory(nextInventory);
     setLastIssuedInvoice(newInvoice);
+
+    void persistStoreNow({
+      products,
+      customers,
+      invoices: nextInvoices,
+      shifts,
+      settings: nextSettings,
+      inventory: nextInventory,
+    });
 
     if (shouldPrint && settings.autoPrintOnSale) {
       void executeInvoicePrint(newInvoice);
@@ -551,7 +652,16 @@ export default function App() {
       notes: payload.notes,
       status: 'abierto',
     };
-    setShifts((prev) => [newShift, ...prev]);
+    const nextShifts = [newShift, ...shifts];
+    setShifts(nextShifts);
+    void persistStoreNow({
+      products,
+      customers,
+      invoices,
+      shifts: nextShifts,
+      settings,
+      inventory,
+    });
     if (payload.printTicket) {
       void executeShiftPrint(newShift);
     }
@@ -601,13 +711,22 @@ export default function App() {
       status: 'cerrado',
     };
 
-    setShifts((prev) => prev.map((s) => (s.id === activeShift.id ? closedShift : s)));
-    // Renueva y limpia el apartado de Registro al cerrar turno sin reiniciar la secuencia de folios
-    setInvoices((prev) =>
-      prev.map((inv) =>
-        inv.archivedFromRegistry ? inv : { ...inv, archivedFromRegistry: true }
-      )
+    const nextShifts = shifts.map((s) => (s.id === activeShift.id ? closedShift : s));
+    // Renueva y limpia el apartado de Registro al cerrar turno sin reiniciar la secuencia de folios ni tocar el inventario
+    const nextInvoices = invoices.map((inv) =>
+      inv.archivedFromRegistry ? inv : { ...inv, archivedFromRegistry: true }
     );
+
+    setShifts(nextShifts);
+    setInvoices(nextInvoices);
+    void persistStoreNow({
+      products,
+      customers,
+      invoices: nextInvoices,
+      shifts: nextShifts,
+      settings,
+      inventory,
+    });
     if (payload.printReport) {
       void executeShiftPrint(closedShift);
     }
@@ -617,9 +736,113 @@ export default function App() {
     const target = invoices.find((i) => i.id === invoiceId);
     if (!target || target.status === 'anulada') return;
 
-    setInvoices((prev) =>
-      prev.map((inv) => (inv.id === invoiceId ? { ...inv, status: 'anulada' } : inv))
+    const restoredDeltas: Record<ProductCategory, number> = {
+      candy: 0,
+      popsicle: 0,
+      postres: 0,
+    };
+    for (const item of target.items) {
+      const cat = normalizeProductCategory(item.category);
+      restoredDeltas[cat] += Math.max(0, Number(item.quantity) || 0);
+    }
+    const updatedTimestamp = new Date().toISOString();
+    const nextInventory = inventory.map((rec) => {
+      const delta = restoredDeltas[rec.category] || 0;
+      if (delta === 0) return rec;
+      const nextSold = Math.max(0, rec.soldUnits - delta);
+      return {
+        ...rec,
+        soldUnits: nextSold,
+        currentStock: rec.initialStock - nextSold,
+        updatedAt: updatedTimestamp,
+      };
+    });
+    const nextInvoices = invoices.map((inv) =>
+      inv.id === invoiceId ? { ...inv, status: 'anulada' as const } : inv
     );
+
+    setInvoices(nextInvoices);
+    setInventory(nextInventory);
+    void persistStoreNow({
+      products,
+      customers,
+      invoices: nextInvoices,
+      shifts,
+      settings,
+      inventory: nextInventory,
+    });
+  };
+
+  const handleSetInitialStock = (category: ProductCategory, initialStock: number) => {
+    const cleanInitial = Math.max(0, Number(initialStock) || 0);
+    const updatedTimestamp = new Date().toISOString();
+    const nextInventory = inventory.map((rec) =>
+      rec.category === category
+        ? {
+            ...rec,
+            initialStock: cleanInitial,
+            currentStock: cleanInitial - rec.soldUnits,
+            updatedAt: updatedTimestamp,
+          }
+        : rec
+    );
+    setInventory(nextInventory);
+    void persistStoreNow({
+      products,
+      customers,
+      invoices,
+      shifts,
+      settings,
+      inventory: nextInventory,
+    });
+  };
+
+  const handleAddStockUnits = (category: ProductCategory, addedUnits: number) => {
+    const cleanAdded = Math.max(0, Number(addedUnits) || 0);
+    if (cleanAdded <= 0) return;
+    const updatedTimestamp = new Date().toISOString();
+    const nextInventory = inventory.map((rec) => {
+      if (rec.category !== category) return rec;
+      const nextInitial = rec.initialStock + cleanAdded;
+      return {
+        ...rec,
+        initialStock: nextInitial,
+        currentStock: nextInitial - rec.soldUnits,
+        updatedAt: updatedTimestamp,
+      };
+    });
+    setInventory(nextInventory);
+    void persistStoreNow({
+      products,
+      customers,
+      invoices,
+      shifts,
+      settings,
+      inventory: nextInventory,
+    });
+  };
+
+  const handleResetCategorySales = (category: ProductCategory) => {
+    const updatedTimestamp = new Date().toISOString();
+    const nextInventory = inventory.map((rec) =>
+      rec.category === category
+        ? {
+            ...rec,
+            soldUnits: 0,
+            currentStock: rec.initialStock,
+            updatedAt: updatedTimestamp,
+          }
+        : rec
+    );
+    setInventory(nextInventory);
+    void persistStoreNow({
+      products,
+      customers,
+      invoices,
+      shifts,
+      settings,
+      inventory: nextInventory,
+    });
   };
 
   const handleSaveProduct = (product: Product) => {
@@ -997,6 +1220,18 @@ export default function App() {
                   onReprintInvoice={(inv) => void executeInvoicePrint(inv)}
                   onPreviewDraft={(draft) => setModalPreviewInvoice(draft)}
                   onDismissLastInvoice={() => setLastIssuedInvoice(null)}
+                />
+              )}
+
+              {activeTab === 'inventario' && (
+                <InventoryManager
+                  inventory={inventory}
+                  products={products}
+                  invoices={invoices}
+                  settings={settings}
+                  onSetInitialStock={handleSetInitialStock}
+                  onAddStockUnits={handleAddStockUnits}
+                  onResetCategorySales={handleResetCategorySales}
                 />
               )}
 

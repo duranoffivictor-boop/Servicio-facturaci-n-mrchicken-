@@ -45,6 +45,24 @@ export const CATEGORY_LABELS: Record<ProductCategory, string> = {
   postres: 'Postres',
 };
 
+export const INVENTORY_CATEGORIES: ProductCategory[] = ['candy', 'popsicle', 'postres'];
+
+export function normalizeProductCategory(raw?: string | null): ProductCategory {
+  if (raw === 'postres') return 'postres';
+  if (raw === 'candy' || raw === 'dulces' || raw === 'golosinas' || raw === 'paquetes') {
+    return 'candy';
+  }
+  return 'popsicle';
+}
+
+export function formatStockUnits(value: number): string {
+  const safe = Number.isFinite(value) ? value : 0;
+  return safe.toLocaleString('es-NI', {
+    minimumFractionDigits: Number.isInteger(safe) ? 0 : 1,
+    maximumFractionDigits: 2,
+  });
+}
+
 export function formatInvoiceCategoryTag(category?: ProductCategory): string {
   if (category === 'candy') return 'Venta Candy';
   if (category === 'postres') return 'Postres';

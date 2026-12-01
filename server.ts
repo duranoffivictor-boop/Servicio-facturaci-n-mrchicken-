@@ -596,6 +596,7 @@ async function startServer() {
       invoices: Array.isArray(candidate.invoices) ? candidate.invoices : [],
       shifts: Array.isArray(candidate.shifts) ? candidate.shifts : [],
       settings: candidate.settings,
+      inventory: Array.isArray(candidate.inventory) ? candidate.inventory : undefined,
     };
 
     try {

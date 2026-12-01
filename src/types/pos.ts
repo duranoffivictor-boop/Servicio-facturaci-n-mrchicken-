@@ -123,5 +123,18 @@ export interface ShiftRecord {
   status: 'abierto' | 'cerrado';
 }
 
-export type ActiveTab = 'facturacion' | 'registro' | 'configuracion' | 'semanal' | 'impresora';
+export interface CategoryInventoryRecord {
+  category: ProductCategory;
+  initialStock: number;
+  soldUnits: number;
+  currentStock: number;
+  updatedAt: string;
+}
 
+export type ActiveTab =
+  | 'facturacion'
+  | 'inventario'
+  | 'registro'
+  | 'configuracion'
+  | 'semanal'
+  | 'impresora';

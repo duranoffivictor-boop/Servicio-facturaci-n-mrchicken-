@@ -134,6 +134,17 @@ CREATE TABLE IF NOT EXISTS "shifts" (
   "sort_order" integer DEFAULT 0 NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS "shifts_user_external_idx" ON "shifts" ("user_uid", "external_id");
+
+CREATE TABLE IF NOT EXISTS "category_inventory" (
+  "row_id" serial PRIMARY KEY NOT NULL,
+  "user_uid" text NOT NULL REFERENCES "users"("uid") ON DELETE CASCADE,
+  "category" text NOT NULL,
+  "initial_stock" double precision DEFAULT 0 NOT NULL,
+  "sold_units" double precision DEFAULT 0 NOT NULL,
+  "current_stock" double precision DEFAULT 0 NOT NULL,
+  "updated_at" timestamp DEFAULT now() NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS "category_inventory_user_cat_idx" ON "category_inventory" ("user_uid", "category");
 `;
 
 async function ensureDatabaseSchema(): Promise<void> {

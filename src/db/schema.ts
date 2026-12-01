@@ -178,6 +178,24 @@ export const shifts = pgTable(
   ]
 );
 
+export const categoryInventory = pgTable(
+  'category_inventory',
+  {
+    rowId: serial('row_id').primaryKey(),
+    userUid: text('user_uid')
+      .notNull()
+      .references(() => users.uid, { onDelete: 'cascade' }),
+    category: text('category').notNull(),
+    initialStock: doublePrecision('initial_stock').notNull().default(0),
+    soldUnits: doublePrecision('sold_units').notNull().default(0),
+    currentStock: doublePrecision('current_stock').notNull().default(0),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [
+    uniqueIndex('category_inventory_user_cat_idx').on(table.userUid, table.category),
+  ]
+);
+
 export const usersRelations = relations(users, ({ one, many }) => ({
   appCredential: one(appCredentials, {
     fields: [users.uid],
@@ -196,6 +214,7 @@ export const usersRelations = relations(users, ({ one, many }) => ({
   invoices: many(invoices),
   shifts: many(shifts),
   authSessions: many(authSessions),
+  categoryInventory: many(categoryInventory),
 }));
 
 export const appCredentialsRelations = relations(appCredentials, ({ one }) => ({
@@ -253,3 +272,11 @@ export const shiftsRelations = relations(shifts, ({ one }) => ({
     references: [users.uid],
   }),
 }));
+
+export const categoryInventoryRelations = relations(categoryInventory, ({ one }) => ({
+  user: one(users, {
+    fields: [categoryInventory.userUid],
+    references: [users.uid],
+  }),
+}));
+

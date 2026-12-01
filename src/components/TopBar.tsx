@@ -10,6 +10,7 @@ interface TopBarProps {
 
 const NAV_ITEMS: Array<{ id: ActiveTab; label: string }> = [
   { id: 'facturacion', label: 'Facturación' },
+  { id: 'inventario', label: 'Inventario' },
   { id: 'registro', label: 'Registro' },
   { id: 'configuracion', label: 'Configuración' },
   { id: 'semanal', label: 'Semanal' },

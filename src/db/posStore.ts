@@ -3,6 +3,7 @@ import { withAutoSchema } from './bootstrapSchema.ts';
 import { db } from './index.ts';
 import {
   businessSettings,
+  categoryInventory,
   customers,
   invoices,
   products,
@@ -10,6 +11,7 @@ import {
 } from './schema.ts';
 import type {
   BusinessSettings,
+  CategoryInventoryRecord,
   Customer,
   Invoice,
   InvoiceStatus,
@@ -26,7 +28,10 @@ export interface PersistedPosState {
   invoices: Invoice[];
   shifts: ShiftRecord[];
   settings: BusinessSettings;
+  inventory?: CategoryInventoryRecord[];
 }
+
+const ALL_INVENTORY_CATEGORIES: ProductCategory[] = ['candy', 'popsicle', 'postres'];
 
 function normalizeCategory(raw: string): ProductCategory {
   if (raw === 'postres') return 'postres';
@@ -38,7 +43,7 @@ function normalizeCategory(raw: string): ProductCategory {
 
 export async function getPosStateForUser(userUid: string): Promise<PersistedPosState | null> {
   try {
-    const [settingsRows, productRows, customerRows, invoiceRows, shiftRows] =
+    const [settingsRows, productRows, customerRows, invoiceRows, shiftRows, inventoryRows] =
       await withAutoSchema(() =>
         Promise.all([
           db
@@ -66,6 +71,10 @@ export async function getPosStateForUser(userUid: string): Promise<PersistedPosS
             .from(shifts)
             .where(eq(shifts.userUid, userUid))
             .orderBy(asc(shifts.sortOrder), asc(shifts.rowId)),
+          db
+            .select()
+            .from(categoryInventory)
+            .where(eq(categoryInventory.userUid, userUid)),
         ])
       );
 
@@ -74,7 +83,8 @@ export async function getPosStateForUser(userUid: string): Promise<PersistedPosS
       productRows.length > 0 ||
       customerRows.length > 0 ||
       invoiceRows.length > 0 ||
-      shiftRows.length > 0;
+      shiftRows.length > 0 ||
+      inventoryRows.length > 0;
 
     if (!hasAnyData) {
       return null;
@@ -144,12 +154,56 @@ export async function getPosStateForUser(userUid: string): Promise<PersistedPosS
       status: row.status === 'cerrado' ? 'cerrado' : 'abierto',
     }));
 
+    const inventoryMap = new Map<ProductCategory, CategoryInventoryRecord>();
+    for (const row of inventoryRows) {
+      const cat = normalizeCategory(row.category);
+      const initialStock = Math.max(0, Number(row.initialStock) || 0);
+      const soldUnits = Math.max(0, Number(row.soldUnits) || 0);
+      inventoryMap.set(cat, {
+        category: cat,
+        initialStock,
+        soldUnits,
+        currentStock: initialStock - soldUnits,
+        updatedAt: row.updatedAt ? row.updatedAt.toISOString() : new Date().toISOString(),
+      });
+    }
+
+    // If inventory rows haven't been initialized yet, derive initial sold counts from emitted invoices
+    const soldFromInvoices: Record<ProductCategory, number> = {
+      candy: 0,
+      popsicle: 0,
+      postres: 0,
+    };
+    if (inventoryMap.size === 0) {
+      for (const inv of mappedInvoices) {
+        if (inv.status !== 'emitida') continue;
+        for (const item of inv.items) {
+          const cat = normalizeCategory(String(item.category || 'popsicle'));
+          soldFromInvoices[cat] += Math.max(0, Number(item.quantity) || 0);
+        }
+      }
+    }
+
+    const mappedInventory: CategoryInventoryRecord[] = ALL_INVENTORY_CATEGORIES.map((cat) => {
+      const existing = inventoryMap.get(cat);
+      if (existing) return existing;
+      const sold = soldFromInvoices[cat] || 0;
+      return {
+        category: cat,
+        initialStock: 0,
+        soldUnits: sold,
+        currentStock: 0 - sold,
+        updatedAt: new Date().toISOString(),
+      };
+    });
+
     return {
       products: mappedProducts,
       customers: mappedCustomers,
       invoices: mappedInvoices,
       shifts: mappedShifts,
       settings: settingsRows[0]?.settingsJson as BusinessSettings,
+      inventory: mappedInventory,
     };
   } catch (error) {
     console.error('Database query failed in getPosStateForUser:', error);
@@ -273,6 +327,44 @@ export async function savePosStateForUser(
             sortOrder: idx,
           }))
         );
+      }
+
+      if (Array.isArray(state.inventory) && state.inventory.length > 0) {
+        const normalizedByCat = new Map<
+          ProductCategory,
+          { initialStock: number; soldUnits: number }
+        >();
+        for (const rec of state.inventory) {
+          const cat = normalizeCategory(String(rec.category || 'popsicle'));
+          normalizedByCat.set(cat, {
+            initialStock: Math.max(0, Number(rec.initialStock) || 0),
+            soldUnits: Math.max(0, Number(rec.soldUnits) || 0),
+          });
+        }
+        for (const cat of ALL_INVENTORY_CATEGORIES) {
+          const entry = normalizedByCat.get(cat);
+          if (!entry) continue;
+          const currentStock = entry.initialStock - entry.soldUnits;
+          await tx
+            .insert(categoryInventory)
+            .values({
+              userUid,
+              category: cat,
+              initialStock: entry.initialStock,
+              soldUnits: entry.soldUnits,
+              currentStock,
+              updatedAt: new Date(),
+            })
+            .onConflictDoUpdate({
+              target: [categoryInventory.userUid, categoryInventory.category],
+              set: {
+                initialStock: entry.initialStock,
+                soldUnits: entry.soldUnits,
+                currentStock,
+                updatedAt: new Date(),
+              },
+            });
+        }
       }
       })
     );
