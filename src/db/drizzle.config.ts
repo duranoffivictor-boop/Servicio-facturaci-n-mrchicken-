@@ -3,26 +3,11 @@ import * as dotenv from 'dotenv';
 
 dotenv.config();
 
-const sqlHost = process.env.SQL_HOST;
-const sqlDbName = process.env.SQL_DB_NAME;
-const user = process.env.SQL_ADMIN_USER || process.env.SQL_USER;
-const password = process.env.SQL_ADMIN_PASSWORD || process.env.SQL_PASSWORD;
+const supabaseDbUrl = (process.env.SUPABASE_DB_URL || '').trim();
 
-if (!sqlHost) {
-  throw new Error('SQL_HOST must be set in environment variables.');
+if (!supabaseDbUrl) {
+  throw new Error('SUPABASE_DB_URL must be set in environment variables to push schema directly.');
 }
-if (!sqlDbName) {
-  throw new Error('SQL_DB_NAME must be set in environment variables.');
-}
-if (!user) {
-  throw new Error('SQL_ADMIN_USER or SQL_USER must be set in environment variables.');
-}
-if (!password) {
-  throw new Error('SQL_ADMIN_PASSWORD or SQL_PASSWORD must be set in environment variables.');
-}
-
-const isRemoteTcpHost =
-  !sqlHost.startsWith('/') && sqlHost !== 'localhost' && sqlHost !== '127.0.0.1';
 
 export default defineConfig({
   schema: './src/db/schema.ts',
@@ -30,12 +15,8 @@ export default defineConfig({
   dialect: 'postgresql',
   schemaFilter: ['public'],
   dbCredentials: {
-    host: sqlHost,
-    port: process.env.SQL_PORT ? Number(process.env.SQL_PORT) : 5432,
-    user: user,
-    password: password,
-    database: sqlDbName,
-    ssl: isRemoteTcpHost ? 'require' : false,
+    url: supabaseDbUrl,
+    ssl: 'require',
   },
   verbose: true,
 });

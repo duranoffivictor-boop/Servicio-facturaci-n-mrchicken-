@@ -129,9 +129,28 @@ export const CatalogManager: React.FC<CatalogManagerProps> = ({
     setUploadingImage(true);
     try {
       const compressed = await compressImageFile(file, 480);
-      setForm((f) => ({ ...f, imageUrl: compressed }));
+      const res = await fetch('/api/storage/product-image', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({ dataUrl: compressed }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        imageUrl?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.ok || !data.imageUrl) {
+        throw new Error(
+          data.error || 'No se pudo subir la imagen a Supabase Storage.'
+        );
+      }
+      setForm((f) => ({ ...f, imageUrl: data.imageUrl! }));
     } catch (err) {
-      setUploadError(err instanceof Error ? err.message : 'No se pudo procesar la imagen.');
+      setUploadError(err instanceof Error ? err.message : 'No se pudo subir la imagen.');
     } finally {
       setUploadingImage(false);
       if (fileInputRef.current) fileInputRef.current.value = '';
@@ -522,7 +541,7 @@ export const CatalogManager: React.FC<CatalogManagerProps> = ({
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-white bg-slate-900 border border-slate-950 hover:bg-slate-800 rounded-lg cursor-pointer transition-colors"
                     >
                       <ImagePlus className="w-3.5 h-3.5" />
-                      {uploadingImage ? 'Procesando...' : 'Elegir Imagen'}
+                      {uploadingImage ? 'Subiendo a Supabase...' : 'Elegir Imagen'}
                     </label>
                     {form.imageUrl && (
                       <button

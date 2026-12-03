@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion, MotionConfig } from 'motion/react';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
-import { LogOut, Printer, X } from 'lucide-react';
+import { FileDown, LogOut, Printer, X } from 'lucide-react';
 import { auth } from './lib/firebase';
 import { CatalogManager } from './components/CatalogManager';
 import { InventoryManager } from './components/InventoryManager';
@@ -59,6 +59,11 @@ import {
   WebSerialPortLike,
   WebUSBDeviceLike,
 } from './utils/printerService';
+import {
+  downloadInvoicePdf,
+  downloadShiftReportPdf,
+  resolveThermalPdfWidth,
+} from './utils/thermalPdf';
 
 interface PersistedAppState {
   products: Product[];
@@ -372,6 +377,17 @@ export default function App() {
         }
         if (!res.ok) {
           setPrintErrorToast('No se pudieron guardar los últimos cambios.');
+          return;
+        }
+        const result = (await res.json().catch(() => ({}))) as {
+          imageUrlOverrides?: Record<string, string>;
+        };
+        const overrides = result?.imageUrlOverrides;
+        if (overrides && Object.keys(overrides).length > 0) {
+          skipNextPersistRef.current = true;
+          setProducts((prev) =>
+            prev.map((p) => (overrides[p.id] ? { ...p, imageUrl: overrides[p.id] } : p))
+          );
         }
       } catch {
         setPrintErrorToast('Error de red al guardar los cambios.');
@@ -528,6 +544,13 @@ export default function App() {
   const handleDownloadShift = useCallback(
     (shift: ShiftRecord) => {
       downloadShiftReportHtml(shift, settings, invoices);
+    },
+    [invoices, settings]
+  );
+
+  const handleDownloadShiftPdf = useCallback(
+    (shift: ShiftRecord) => {
+      downloadShiftReportPdf(shift, settings, invoices);
     },
     [invoices, settings]
   );
@@ -1393,7 +1416,15 @@ export default function App() {
                 >
                   Vista previa · {modalPreviewInvoice.folio}
                 </h2>
-                <div className="flex items-center gap-2.5">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => downloadInvoicePdf(modalPreviewInvoice, settings)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-emerald-950 bg-emerald-50 border border-emerald-400 hover:bg-emerald-100 rounded-lg"
+                  >
+                    <FileDown className="w-3.5 h-3.5 text-emerald-800" />
+                    Guardar PDF ({resolveThermalPdfWidth(settings.paperWidth)})
+                  </button>
                   <button
                     type="button"
                     onClick={() => void executeInvoicePrint(modalPreviewInvoice)}
@@ -1429,6 +1460,7 @@ export default function App() {
           onCloseShift={handleCloseShift}
           onReprintShift={(s) => void executeShiftPrint(s)}
           onDownloadShift={handleDownloadShift}
+          onDownloadShiftPdf={handleDownloadShiftPdf}
         />
       </div>
 

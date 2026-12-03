@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Ban, Download, Eye, FileSpreadsheet, Printer, Search } from 'lucide-react';
+import { Ban, Download, Eye, FileDown, FileSpreadsheet, Printer, Search } from 'lucide-react';
 import { BusinessSettings, Invoice, PaymentMethod } from '../types/pos';
 import {
   exportInvoicesToCsv,
@@ -11,6 +11,7 @@ import {
   PAYMENT_METHOD_LABELS,
 } from '../utils/formatters';
 import { formatPlainTextReceipt } from '../utils/printerService';
+import { downloadInvoicePdf, resolveThermalPdfWidth } from '../utils/thermalPdf';
 
 interface InvoiceHistoryProps {
   invoices: Invoice[];
@@ -321,6 +322,15 @@ export const InvoiceHistory: React.FC<InvoiceHistoryProps> = ({
                       >
                         <Printer className="w-3.5 h-3.5" />
                         Imprimir Copia
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => downloadInvoicePdf(inv, settings)}
+                        title={`Guardar factura en PDF (${resolveThermalPdfWidth(settings.paperWidth)})`}
+                        className="inline-flex items-center gap-1 px-3 py-2 text-xs font-bold text-emerald-950 bg-emerald-50 border border-emerald-400 hover:bg-emerald-100 rounded-lg transition-colors whitespace-nowrap"
+                      >
+                        <FileDown className="w-3.5 h-3.5 text-emerald-800" />
+                        PDF
                       </button>
                       <button
                         type="button"

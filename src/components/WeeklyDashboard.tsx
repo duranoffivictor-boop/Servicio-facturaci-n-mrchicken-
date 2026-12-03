@@ -3,6 +3,7 @@ import {
   ArrowDownRight,
   ArrowUpRight,
   Download,
+  FileDown,
   FileSpreadsheet,
   Printer,
   TrendingUp,
@@ -10,6 +11,7 @@ import {
 import { BusinessSettings, Invoice, Product, ShiftRecord } from '../types/pos';
 import { formatCurrency, formatDateTime, formatShortDate } from '../utils/formatters';
 import { downloadShiftReportHtml } from '../utils/printerService';
+import { downloadShiftReportPdf, resolveThermalPdfWidth } from '../utils/thermalPdf';
 
 interface WeeklyDashboardProps {
   invoices: Invoice[];
@@ -633,6 +635,16 @@ export const WeeklyDashboard: React.FC<WeeklyDashboardProps> = ({
                       <div className="inline-flex items-center gap-1.5">
                         <button
                           type="button"
+                          onClick={() => downloadShiftReportPdf(s, settings, invoices)}
+                          title={`Guardar cierre en PDF (${resolveThermalPdfWidth(settings.paperWidth)})`}
+                          aria-label={`Guardar cierre ${s.folio} en PDF`}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold bg-emerald-50 border border-emerald-400 text-emerald-950 hover:bg-emerald-100 rounded-md"
+                        >
+                          <FileDown className="w-3.5 h-3.5 text-emerald-800" />
+                          PDF
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => onReprintShift(s)}
                           title="Imprimir cierre de ventas"
                           aria-label={`Imprimir cierre ${s.folio}`}
@@ -643,7 +655,7 @@ export const WeeklyDashboard: React.FC<WeeklyDashboardProps> = ({
                         <button
                           type="button"
                           onClick={() => handleDownloadShiftReport(s)}
-                          title="Descargar cierre de ventas"
+                          title="Descargar cierre HTML"
                           aria-label={`Descargar cierre ${s.folio}`}
                           className="p-1.5 bg-white border border-slate-300 text-slate-800 hover:text-slate-950 hover:bg-slate-100 rounded-md"
                         >

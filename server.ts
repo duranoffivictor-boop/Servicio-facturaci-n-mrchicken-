@@ -6,6 +6,7 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import { adminAuth } from './src/lib/firebase-admin.ts';
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import {
+  ensureEnvConfiguredAdminUser,
   getAppCredentialForUser,
   getFirstAppCredential,
 } from './src/db/credentials.ts';
@@ -15,6 +16,10 @@ import {
   savePosStateForUser,
   type PersistedPosState,
 } from './src/db/posStore.ts';
+import {
+  isSupabaseConfigured,
+  uploadProductImageFromDataUrl,
+} from './src/db/supabaseClient.ts';
 import {
   createDefaultInventory,
   DEFAULT_CUSTOMERS,
@@ -76,8 +81,6 @@ function getOrCreateRelayBucket(uid: string): RelayUserBucket {
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
 const ROOT_DIR = process.cwd();
-const LEGACY_DATA_DIR = path.resolve(ROOT_DIR, 'server-data');
-const LEGACY_DB_FILE = path.resolve(LEGACY_DATA_DIR, 'db.json');
 const SESSION_COOKIE_NAME = 'vd_pos_session';
 const SESSION_MAX_AGE_SECONDS = 365 * 24 * 60 * 60; // 365 days durable session
 
@@ -88,26 +91,6 @@ interface LoginAttemptState {
 
 const loginAttempts = new Map<string, LoginAttemptState>();
 const resetAttempts = new Map<string, LoginAttemptState>();
-
-function ensureSafeLegacyPath(targetPath: string): string {
-  const resolved = path.resolve(targetPath);
-  if (!resolved.startsWith(LEGACY_DATA_DIR + path.sep)) {
-    throw new Error('Ruta de archivo fuera del directorio permitido');
-  }
-  return resolved;
-}
-
-function readLegacyDbStateOnce(): Partial<PersistedPosState> | null {
-  try {
-    const safePath = ensureSafeLegacyPath(LEGACY_DB_FILE);
-    if (!fs.existsSync(safePath)) return null;
-    const raw = fs.readFileSync(safePath, 'utf-8');
-    const parsed = JSON.parse(raw) as Partial<PersistedPosState>;
-    return parsed && typeof parsed === 'object' ? parsed : null;
-  } catch {
-    return null;
-  }
-}
 
 function recordFailedAttempt(
   map: Map<string, LoginAttemptState>,
@@ -311,7 +294,7 @@ async function startServer() {
   app.use(express.json({ limit: '12mb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true });
+    res.json({ ok: true, storage: 'supabase', configured: isSupabaseConfigured() });
   });
 
   // Check durable session cookie on page load / refresh
@@ -368,6 +351,7 @@ async function startServer() {
     }
 
     try {
+      await ensureEnvConfiguredAdminUser();
       const stored = await getAppCredentialForUser(uid);
       if (!stored) {
         res.status(403).json({
@@ -389,7 +373,12 @@ async function startServer() {
       });
     } catch (error) {
       console.error('Failed to check app auth status:', error);
-      res.status(500).json({ error: 'Error al consultar el estado de acceso.' });
+      res.status(500).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Error al consultar el estado de acceso.',
+      });
     }
   });
 
@@ -429,6 +418,7 @@ async function startServer() {
     }
 
     try {
+      await ensureEnvConfiguredAdminUser();
       const stored = await getAppCredentialForUser(uid);
       if (!stored) {
         res.status(403).json({
@@ -466,6 +456,7 @@ async function startServer() {
   // Direct POS credential status (when user skips Google Sign-In)
   app.get('/api/app-auth/direct-status', async (req: Request, res: Response) => {
     try {
+      await ensureEnvConfiguredAdminUser();
       const configured = await getFirstAppCredential();
       if (!configured) {
         res.status(403).json({
@@ -486,7 +477,12 @@ async function startServer() {
       });
     } catch (error) {
       console.error('Failed to check direct app auth status:', error);
-      res.status(500).json({ error: 'Error al consultar el estado de acceso.' });
+      res.status(500).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Error al consultar el estado de acceso.',
+      });
     }
   });
 
@@ -520,6 +516,7 @@ async function startServer() {
     }
 
     try {
+      await ensureEnvConfiguredAdminUser();
       const configured = await getFirstAppCredential();
       if (!configured) {
         res.status(403).json({
@@ -556,7 +553,12 @@ async function startServer() {
       });
     } catch (error) {
       console.error('Failed to verify direct app credentials:', error);
-      res.status(500).json({ error: 'Error al validar tus credenciales.' });
+      res.status(500).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Error al validar tus credenciales.',
+      });
     }
   });
 
@@ -569,29 +571,44 @@ async function startServer() {
     }
 
     try {
-      let state = await getPosStateForUser(uid);
-
-      // Migrate legacy local server-data/db.json into PostgreSQL once if DB is empty for this user
-      if (!state) {
-        const legacy = readLegacyDbStateOnce();
-        if (legacy && legacy.settings) {
-          const migrated: PersistedPosState = {
-            products: Array.isArray(legacy.products) ? legacy.products : [],
-            customers: Array.isArray(legacy.customers) ? legacy.customers : [],
-            invoices: Array.isArray(legacy.invoices) ? legacy.invoices : [],
-            shifts: Array.isArray(legacy.shifts) ? legacy.shifts : [],
-            settings: legacy.settings,
-          };
-          await savePosStateForUser(uid, migrated);
-          state = await getPosStateForUser(uid);
-        }
-      }
-
+      const state = await getPosStateForUser(uid);
       res.json({ state });
     } catch (error) {
-      console.error('Failed to fetch POS store:', error);
+      console.error('Failed to fetch POS store from Supabase:', error);
       res.status(500).json({
-        error: 'No se pudieron cargar los datos guardados. Intenta nuevamente.',
+        error:
+          error instanceof Error
+            ? error.message
+            : 'No se pudieron cargar los datos guardados desde Supabase.',
+      });
+    }
+  });
+
+  // Upload product image directly to Supabase Storage (bucket: product-images)
+  app.post('/api/storage/product-image', requirePosSession, async (req: PosSessionRequest, res: Response) => {
+    const uid = req.posUid;
+    if (!uid) {
+      res.status(401).json({ error: 'Usuario no autenticado' });
+      return;
+    }
+
+    const body = req.body as { dataUrl?: unknown };
+    const dataUrl = typeof body?.dataUrl === 'string' ? body.dataUrl : '';
+    if (!dataUrl) {
+      res.status(400).json({ error: 'No se recibió ninguna imagen para subir.' });
+      return;
+    }
+
+    try {
+      const imageUrl = await uploadProductImageFromDataUrl(uid, dataUrl);
+      res.json({ ok: true, imageUrl });
+    } catch (error) {
+      console.error('Failed to upload product image to Supabase Storage:', error);
+      res.status(500).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : 'No se pudo guardar la imagen en Supabase Storage.',
       });
     }
   });
@@ -625,12 +642,19 @@ async function startServer() {
     };
 
     try {
-      await savePosStateForUser(uid, normalizedState);
-      res.json({ ok: true, savedAt: new Date().toISOString() });
+      const { imageUrlOverrides } = await savePosStateForUser(uid, normalizedState);
+      res.json({
+        ok: true,
+        savedAt: new Date().toISOString(),
+        imageUrlOverrides,
+      });
     } catch (error) {
-      console.error('Failed to save POS store:', error);
+      console.error('Failed to save POS store to Supabase:', error);
       res.status(500).json({
-        error: 'No se pudieron guardar los cambios en el servidor.',
+        error:
+          error instanceof Error
+            ? error.message
+            : 'No se pudieron guardar los cambios en Supabase.',
       });
     }
   });

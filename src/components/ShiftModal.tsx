@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, Clock, Download, Printer, UserCheck, X } from 'lucide-react';
+import { CheckCircle2, Clock, Download, FileDown, Printer, UserCheck, X } from 'lucide-react';
 import { BusinessSettings, Invoice, PaymentMethod, ShiftRecord } from '../types/pos';
 import {
   CATEGORY_LABELS,
@@ -8,6 +8,7 @@ import {
   formatDateTime,
   PAYMENT_METHOD_LABELS,
 } from '../utils/formatters';
+import { resolveThermalPdfWidth } from '../utils/thermalPdf';
 
 interface ShiftModalProps {
   isOpen: boolean;
@@ -29,6 +30,7 @@ interface ShiftModalProps {
   }) => ShiftRecord | null;
   onReprintShift: (shift: ShiftRecord) => void;
   onDownloadShift: (shift: ShiftRecord) => void;
+  onDownloadShiftPdf: (shift: ShiftRecord) => void;
 }
 
 export const ShiftModal: React.FC<ShiftModalProps> = ({
@@ -42,6 +44,7 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({
   onCloseShift,
   onReprintShift,
   onDownloadShift,
+  onDownloadShiftPdf,
 }) => {
   const [ownerName, setOwnerName] = useState('Azira Arcia');
   const [openingCashInput, setOpeningCashInput] = useState('500');
@@ -298,23 +301,31 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({
                 )}
               </div>
 
-              {/* Print AND Download Actions */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
+              {/* Print, PDF & HTML Download Actions */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2">
                 <button
                   type="button"
                   onClick={() => onReprintShift(justClosedShift)}
-                  className="inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-bold text-white bg-rose-600 border border-rose-800 hover:bg-rose-700 rounded-xl transition-colors"
+                  className="inline-flex items-center justify-center gap-2 px-3.5 py-3 text-xs sm:text-sm font-bold text-white bg-rose-600 border border-rose-800 hover:bg-rose-700 rounded-xl transition-colors"
                 >
-                  <Printer className="w-4 h-4" />
+                  <Printer className="w-4 h-4 shrink-0" />
                   Imprimir Cierre
                 </button>
                 <button
                   type="button"
-                  onClick={() => onDownloadShift(justClosedShift)}
-                  className="inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-bold text-slate-950 bg-slate-100 border border-slate-400 hover:bg-slate-200 rounded-xl transition-colors"
+                  onClick={() => onDownloadShiftPdf(justClosedShift)}
+                  className="inline-flex items-center justify-center gap-2 px-3.5 py-3 text-xs sm:text-sm font-bold text-emerald-950 bg-emerald-50 border border-emerald-400 hover:bg-emerald-100 rounded-xl transition-colors"
                 >
-                  <Download className="w-4 h-4" />
-                  Descargar Cierre
+                  <FileDown className="w-4 h-4 shrink-0 text-emerald-800" />
+                  Guardar PDF ({resolveThermalPdfWidth(settings.paperWidth)})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDownloadShift(justClosedShift)}
+                  className="inline-flex items-center justify-center gap-2 px-3.5 py-3 text-xs sm:text-sm font-bold text-slate-950 bg-slate-100 border border-slate-400 hover:bg-slate-200 rounded-xl transition-colors"
+                >
+                  <Download className="w-4 h-4 shrink-0" />
+                  Descargar HTML
                 </button>
               </div>
 
@@ -409,14 +420,23 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({
                     Abierto: {formatDateTime(activeShift.openedAt)}
                   </p>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onDownloadShiftPdf(activeShift)}
+                    title={`Guardar cierre en PDF (${resolveThermalPdfWidth(settings.paperWidth)})`}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 font-bold text-emerald-950 bg-emerald-50 border border-emerald-400 hover:bg-emerald-100 rounded-md"
+                  >
+                    <FileDown className="w-3.5 h-3.5 text-emerald-800" />
+                    PDF ({resolveThermalPdfWidth(settings.paperWidth)})
+                  </button>
                   <button
                     type="button"
                     onClick={() => onDownloadShift(activeShift)}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold text-slate-900 bg-white border border-slate-300 hover:bg-slate-100 rounded-md"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    Descargar
+                    HTML
                   </button>
                   <button
                     type="button"
@@ -617,9 +637,19 @@ export const ShiftModal: React.FC<ShiftModalProps> = ({
                       <div className="flex items-center gap-1.5 shrink-0">
                         <button
                           type="button"
+                          onClick={() => onDownloadShiftPdf(s)}
+                          className="inline-flex items-center gap-1 px-2 py-1.5 text-[11px] font-bold text-emerald-950 bg-emerald-50 border border-emerald-400 hover:bg-emerald-100 rounded-md"
+                          title={`Guardar cierre en PDF (${resolveThermalPdfWidth(settings.paperWidth)})`}
+                          aria-label={`Guardar cierre ${s.folio} en PDF`}
+                        >
+                          <FileDown className="w-3.5 h-3.5 text-emerald-800" />
+                          PDF
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => onDownloadShift(s)}
                           className="p-1.5 border border-slate-300 bg-white text-slate-800 hover:text-slate-950 hover:bg-slate-100 rounded-md"
-                          title="Descargar cierre"
+                          title="Descargar cierre HTML"
                           aria-label={`Descargar cierre ${s.folio}`}
                         >
                           <Download className="w-3.5 h-3.5" />

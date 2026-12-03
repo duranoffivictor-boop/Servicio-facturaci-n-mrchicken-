@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   CreditCard,
   Eye,
+  FileDown,
   Minus,
   Plus,
   Printer,
@@ -39,6 +40,7 @@ import {
   PAYMENT_METHOD_LABELS,
 } from '../utils/formatters';
 import { playAddBeep, playSaleSuccessChime } from '../utils/soundEffects';
+import { downloadInvoicePdf, resolveThermalPdfWidth } from '../utils/thermalPdf';
 import { ProductVisual } from './ProductVisual';
 
 interface PosTerminalProps {
@@ -717,16 +719,26 @@ export const PosTerminal: React.FC<PosTerminalProps> = ({
                 </div>
               </div>
 
-              {/* Print & New Sale Actions */}
+              {/* Print, PDF & New Sale Actions */}
               <div className="space-y-2 pt-2 border-t border-slate-200 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => onReprintInvoice(lastIssuedInvoice)}
-                  className="w-full py-3 px-4 inline-flex items-center justify-center gap-2 text-sm font-bold text-white bg-rose-600 border border-rose-800 hover:bg-rose-700 active:scale-[0.99] rounded-xl transition-all shadow-sm"
-                >
-                  <Printer className="w-4 h-4" />
-                  Imprimir Ticket ({printerLabel})
-                </button>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onReprintInvoice(lastIssuedInvoice)}
+                    className="py-3 px-3 inline-flex items-center justify-center gap-2 text-xs sm:text-sm font-bold text-white bg-rose-600 border border-rose-800 hover:bg-rose-700 active:scale-[0.99] rounded-xl transition-all shadow-sm"
+                  >
+                    <Printer className="w-4 h-4 shrink-0" />
+                    Imprimir ({printerLabel})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => downloadInvoicePdf(lastIssuedInvoice, settings)}
+                    className="py-3 px-3 inline-flex items-center justify-center gap-2 text-xs sm:text-sm font-bold text-slate-950 bg-emerald-50 border border-emerald-400 hover:bg-emerald-100 active:scale-[0.99] rounded-xl transition-all"
+                  >
+                    <FileDown className="w-4 h-4 shrink-0 text-emerald-800" />
+                    Guardar PDF ({resolveThermalPdfWidth(settings.paperWidth)})
+                  </button>
+                </div>
 
                 <div className="grid grid-cols-2 gap-2">
                   <button
